@@ -1,0 +1,12 @@
+[package]
+name = "tm-engine-adapter"
+description = "Connects the reconstruction engine (topology-mapper-engine) to the frontend Backend contract"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+tm-model.workspace = true
+topology-mapper-engine.workspace = true
+serde_json.workspace = true

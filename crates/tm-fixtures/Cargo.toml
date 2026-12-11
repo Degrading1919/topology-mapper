@@ -1,0 +1,13 @@
+[package]
+name = "tm-fixtures"
+description = "TEMPORARY fixture backend and demo dataset. Replace with the real backend."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tm-model.workspace = true
+tm-diagram.workspace = true

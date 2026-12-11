@@ -13,3 +13,45 @@ serde_json = "1"
 [[bin]]
 name = "topology-mapper"
 path = "src/main.rs"
+
+# ---------------------------------------------------------------------------
+# Workspace: the engine (this package, maintained by the reconstruction
+# workstream) plus the desktop frontend crates under crates/. One shared
+# Cargo.lock and one vendored source directory (vendor/crates).
+# ---------------------------------------------------------------------------
+[workspace]
+resolver = "3"
+members = [".", "crates/tm-model", "crates/tm-diagram", "crates/tm-fixtures", "crates/tm-engine-adapter", "crates/tm-app"]
+default-members = [".", "crates/tm-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.92"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+topology-mapper-engine = { path = "." }
+tm-model = { path = "crates/tm-model" }
+tm-diagram = { path = "crates/tm-diagram" }
+tm-fixtures = { path = "crates/tm-fixtures" }
+tm-engine-adapter = { path = "crates/tm-engine-adapter" }
+usvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
+svg2pdf = { version = "0.13", default-features = false, features = ["text"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+eframe = { version = "0.35", default-features = false, features = ["glow", "default_fonts", "x11"] }
+rfd = { version = "0.15", default-features = false }
+
+[profile.release]
+opt-level = 3
+codegen-units = 16
+strip = true
+panic = "abort"
+
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 2

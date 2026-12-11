@@ -1,0 +1,16 @@
+[package]
+name = "tm-diagram"
+description = "Diagram document, layout, link geometry, glyphs and export (headless)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tm-model.workspace = true
+usvg.workspace = true
+resvg.workspace = true
+svg2pdf.workspace = true
+image.workspace = true

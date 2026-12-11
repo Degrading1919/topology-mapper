@@ -1,0 +1,26 @@
+[package]
+name = "tm-app"
+description = "Topology Mapper desktop application"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "topology-mapper-app"
+path = "src/main.rs"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tm-model.workspace = true
+tm-diagram.workspace = true
+tm-fixtures.workspace = true
+eframe.workspace = true
+image.workspace = true
+resvg.workspace = true
+usvg.workspace = true
+tm-engine-adapter.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+rfd.workspace = true
