@@ -1,9 +1,11 @@
 //! In-process network reconstruction. Import adapters and presentation remain
 //! separate from the deterministic evidence rules.
+mod lldp;
 mod model;
 mod parser;
 mod rules;
 
+pub use lldp::openconfig_lldp;
 pub use model::*;
 pub use parser::BuiltinAdapters;
 use petgraph::{algo::kosaraju_scc, graph::UnGraph};

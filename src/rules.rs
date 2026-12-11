@@ -8,6 +8,7 @@ use std::{
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct Key<'a>(&'a str, &'a str);
 type Pairs<'a> = BTreeMap<(Key<'a>, Key<'a>), Vec<SourceRef>>;
+type DirectPairs<'a> = BTreeMap<(Key<'a>, Key<'a>, IpNet), Vec<SourceRef>>;
 
 pub(crate) struct Rules<'a> {
     devices: &'a BTreeMap<String, Device>,
@@ -79,6 +80,37 @@ fn usable(ip: IpAddr) -> bool {
         }
 }
 
+fn shared_prefix(a: &Address, b: &Address) -> Option<IpNet> {
+    if a.ip == b.ip || a.prefix_len != b.prefix_len {
+        return None;
+    }
+    let prefix = IpNet::new(a.ip, a.prefix_len).ok()?.trunc();
+    prefix.contains(&b.ip).then_some(prefix)
+}
+
+fn ospf_facts(a: &Interface, b: &Interface) -> Option<[SourceRef; 2]> {
+    let area = |value: &str| {
+        value
+            .parse::<u32>()
+            .ok()
+            .or_else(|| value.parse::<Ipv4Addr>().ok().map(u32::from))
+    };
+    let (a_area, b_area) = (
+        a.attributes.get("ospf_area")?,
+        b.attributes.get("ospf_area")?,
+    );
+    let (a_network, b_network) = (property(a, "ospf_network"), property(b, "ospf_network"));
+    if area(&a_area.value).is_none()
+        || area(&a_area.value) != area(&b_area.value)
+        || property(a, "ospf_passive") == Some("true")
+        || property(b, "ospf_passive") == Some("true")
+        || matches!((a_network, b_network), (Some(a), Some(b)) if a != b)
+    {
+        return None;
+    }
+    Some([a_area.reference.clone(), b_area.reference.clone()])
+}
+
 impl<'a> Rules<'a> {
     pub(crate) fn new(devices: &'a BTreeMap<String, Device>) -> Self {
         let mut rules = Self {
@@ -114,8 +146,9 @@ impl<'a> Rules<'a> {
 
     fn enabled(&self, key: Key<'_>) -> bool {
         let port = self.port(key);
-        let parent =
-            property(port, "parent").or_else(|| key.1.rsplit_once('.').map(|parts| parts.0));
+        let parent = property(port, "physical_port")
+            .or_else(|| property(port, "parent"))
+            .or_else(|| key.1.rsplit_once('.').map(|parts| parts.0));
         !port.disabled
             && !parent
                 .and_then(|name| self.devices[key.0].interfaces.get(&interface_key(name)))
@@ -130,9 +163,21 @@ impl<'a> Rules<'a> {
         else {
             return None;
         };
-        let (name, _) = self.devices[*device]
-            .interfaces
-            .get_key_value(&interface_key(&supplied.interface))?;
+        let interfaces = &self.devices[*device].interfaces;
+        let (name, _) = interfaces
+            .get_key_value(&interface_key(&supplied.interface))
+            .or_else(|| {
+                let physical = physical_port_key(&supplied.interface);
+                let mut matches = interfaces
+                    .iter()
+                    .filter(|(key, _)| physical_port_key(key) == physical);
+                let first = matches.next()?;
+                if matches.next().is_none() {
+                    Some(first)
+                } else {
+                    None
+                }
+            })?;
         Some(Key(device, name))
     }
 
@@ -224,7 +269,7 @@ impl<'a> Rules<'a> {
             })
     }
 
-    pub(crate) fn bgp(&self, output: &mut Vec<Relationship>) -> Pairs<'a> {
+    pub(crate) fn bgp(&self, output: &mut Vec<Relationship>) -> DirectPairs<'a> {
         type PeerKey<'a> = (&'a str, usize);
         type Candidate<'a> = (PeerKey<'a>, Key<'a>, Key<'a>);
         let mut index = BTreeMap::<(&str, &str, IpAddr), Vec<(PeerKey<'_>, &Peer)>>::new();
@@ -253,7 +298,9 @@ impl<'a> Rules<'a> {
                     .push((key, address));
             }
         }
-        let mut matches = BTreeMap::<PeerKey<'_>, BTreeMap<Candidate<'_>, Vec<SourceRef>>>::new();
+        let mut matches =
+            BTreeMap::<PeerKey<'_>, BTreeMap<Candidate<'_>, (Option<IpNet>, Vec<SourceRef>)>>::new(
+            );
         for (&local_id, &local) in &peer_list {
             let Some(local_as) = local.remote_as else {
                 continue;
@@ -288,19 +335,28 @@ impl<'a> Rules<'a> {
                             ],
                         ]
                         .concat();
+                        let direct = shared_prefix(local_address, remote_address);
                         matches
                             .entry(local_id)
                             .or_default()
-                            .insert((remote_id, a, b), refs);
+                            .insert((remote_id, a, b), (direct, refs));
                     }
                 }
             }
         }
-        let mut pairs = Pairs::new();
+        // Numbered parallel sessions between the same ASes often admit
+        // several syntactically reciprocal permutations. Prefer on-link
+        // address pairs when a peer has such a candidate.
+        for candidates in matches.values_mut() {
+            if candidates.values().any(|(direct, _)| direct.is_some()) {
+                candidates.retain(|_, (direct, _)| direct.is_some());
+            }
+        }
+        let mut pairs = DirectPairs::new();
         for (id, peer) in peer_list {
             let candidates = matches.get(&id);
             if let Some(candidates) = candidates.filter(|c| c.len() == 1) {
-                let (&(remote, a, b), refs) = candidates.first_key_value().unwrap();
+                let (&(remote, a, b), (prefix, refs)) = candidates.first_key_value().unwrap();
                 if matches
                     .get(&remote)
                     .is_some_and(|entries| entries.len() == 1 && entries.contains_key(&(id, b, a)))
@@ -314,7 +370,13 @@ impl<'a> Rules<'a> {
                             "reciprocal_bgp_and_address_ownership",
                             refs.clone(),
                         ));
-                        pairs.entry(ordered(a, b)).or_default().extend(refs.clone());
+                        if let Some(prefix) = prefix {
+                            let (a, b) = ordered(a, b);
+                            pairs
+                                .entry((a, b, *prefix))
+                                .or_default()
+                                .extend(refs.clone());
+                        }
                     }
                     continue;
                 }
@@ -353,7 +415,7 @@ impl<'a> Rules<'a> {
     pub(crate) fn connected(
         &self,
         wires: &Pairs<'a>,
-        peers: &Pairs<'a>,
+        peers: &DirectPairs<'a>,
         output: &mut Vec<Relationship>,
         diagnostics: &mut Vec<Diagnostic>,
     ) {
@@ -364,11 +426,15 @@ impl<'a> Rules<'a> {
         for (device_id, device) in self.devices {
             for (name, port) in &device.interfaces {
                 let key = Key(device_id, name);
-                if !self.enabled(key) || name.starts_with("loopback") {
+                if !self.enabled(key)
+                    || name.starts_with("loopback")
+                    || property(port, "loopback") == Some("true")
+                {
                     continue;
                 }
-                if let Some(parent) =
-                    property(port, "parent").or_else(|| name.rsplit_once('.').map(|p| p.0))
+                if let Some(parent) = property(port, "physical_port")
+                    .or_else(|| property(port, "parent"))
+                    .or_else(|| name.rsplit_once('.').map(|p| p.0))
                     && let Some((parent, _)) =
                         device.interfaces.get_key_value(&interface_key(parent))
                 {
@@ -440,6 +506,41 @@ impl<'a> Rules<'a> {
                             );
                         }
                     }
+                    let (left, right) = (self.port(a), self.port(b));
+                    if self.enabled(a)
+                        && self.enabled(b)
+                        && [left, right]
+                            .iter()
+                            .all(|port| property(port, "ospf_network") == Some("point-to-point"))
+                        && [left, right].iter().any(|port| {
+                            property(port, "unnumbered").is_some()
+                                || port
+                                    .addresses
+                                    .iter()
+                                    .all(|addr| !addr.ip.is_ipv4() || addr.prefix_len == 32)
+                        })
+                        && let Some(areas) = ospf_facts(left, right)
+                    {
+                        let evidence = [left, right]
+                            .into_iter()
+                            .flat_map(|port| {
+                                ["ospf_network", "unnumbered"]
+                                    .into_iter()
+                                    .filter_map(|key| port.attributes.get(key))
+                            })
+                            .map(|fact| fact.reference.clone());
+                        let mut link = edge(
+                            RelationshipKind::OspfAdjacency,
+                            endpoint(a),
+                            endpoint(b),
+                            Status::Candidate,
+                            "observed_wire_and_ospf_unnumbered",
+                            refs.iter().cloned().chain(areas).chain(evidence),
+                        );
+                        link.attributes
+                            .insert("transport".into(), "unnumbered".into());
+                        output.push(link);
+                    }
                 }
             }
             let (left, right) = (self.port(a), self.port(b));
@@ -471,6 +572,47 @@ impl<'a> Rules<'a> {
                     ("vlan_b".into(), vb.value.clone()),
                 ]);
                 output.push(link);
+            }
+        }
+        for (&(a, b, prefix), refs) in peers {
+            let left = (
+                &self.devices[a.0].scope[..],
+                &self.port(a).vrf[..],
+                self.tag(a),
+                prefix,
+            );
+            let right = (
+                &self.devices[b.0].scope[..],
+                &self.port(b).vrf[..],
+                self.tag(b),
+                prefix,
+            );
+            if left == right
+                || left.2 != right.2
+                || observed.contains(&((a, b), prefix))
+                || wire_peers
+                    .get(&a)
+                    .is_some_and(|links| wire_peers.contains_key(&b) && !links.contains(&b))
+            {
+                continue;
+            }
+            // A direct BGP match can bridge independently named local
+            // contexts. A shared segment still requires segment evidence.
+            if let (Some(x), Some(y)) = (groups.get(&left), groups.get(&right))
+                && x.len() == 1
+                && y.len() == 1
+                && let (Some(&fa), Some(&fb)) = (x.get(&a), y.get(&b))
+            {
+                self.adjacency(
+                    output,
+                    a,
+                    b,
+                    prefix,
+                    [fa, fb],
+                    refs,
+                    Status::Candidate,
+                    "reciprocal_bgp_across_local_contexts",
+                );
             }
         }
         for ((scope, vrf, encapsulation, prefix), members) in groups {
@@ -506,7 +648,7 @@ impl<'a> Rules<'a> {
                 if observed.contains(&(pair, prefix)) {
                     continue;
                 }
-                let protocol = peers.get(&pair);
+                let protocol = peers.get(&(pair.0, pair.1, prefix));
                 if two_point || protocol.is_some() {
                     if let (Some(left), Some(_)) = (wire_peers.get(&a), wire_peers.get(&b))
                         && !left.contains(&b)
@@ -583,25 +725,15 @@ impl<'a> Rules<'a> {
         let (x, y) = (self.port(a), self.port(b));
         for (name, kind) in [
             ("mpls", RelationshipKind::MplsCapableLink),
-            ("ospf_area", RelationshipKind::OspfAdjacency),
+            ("ldp_ipv4", RelationshipKind::MplsCapableLink),
         ] {
             let (Some(fa), Some(fb)) = (x.attributes.get(name), y.attributes.get(name)) else {
                 continue;
             };
-            let area = |value: &str| {
-                value
-                    .parse::<u32>()
-                    .ok()
-                    .or_else(|| value.parse::<Ipv4Addr>().ok().map(u32::from))
-            };
             let compatible = if name == "mpls" {
                 fa.value == fb.value
             } else {
-                matches!(prefix, IpNet::V4(_))
-                    && area(&fa.value).is_some()
-                    && area(&fa.value) == area(&fb.value)
-                    && property(x, "ospf_passive").is_none()
-                    && property(y, "ospf_passive").is_none()
+                matches!(prefix, IpNet::V4(_)) && fa.value == "enable" && fb.value == "enable"
             };
             if compatible {
                 output.push(edge(
@@ -609,7 +741,11 @@ impl<'a> Rules<'a> {
                     endpoint(a),
                     endpoint(b),
                     Status::Candidate,
-                    "matching_interface_configuration",
+                    if name == "mpls" {
+                        "matching_interface_configuration"
+                    } else {
+                        "matching_ldp_configuration"
+                    },
                     [
                         refs.as_slice(),
                         &[fa.reference.clone(), fb.reference.clone()],
@@ -617,6 +753,18 @@ impl<'a> Rules<'a> {
                     .concat(),
                 ));
             }
+        }
+        if matches!(prefix, IpNet::V4(_))
+            && let Some(areas) = ospf_facts(x, y)
+        {
+            output.push(edge(
+                RelationshipKind::OspfAdjacency,
+                endpoint(a),
+                endpoint(b),
+                Status::Candidate,
+                "matching_interface_configuration",
+                refs.into_iter().chain(areas),
+            ));
         }
     }
 

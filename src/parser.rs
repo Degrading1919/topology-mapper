@@ -5,11 +5,15 @@ use std::{
     net::{IpAddr, Ipv4Addr},
     path::Path,
 };
+mod sros;
 
 pub struct BuiltinAdapters;
 
 impl Adapter for BuiltinAdapters {
     fn parse(&self, source: &Source) -> (Option<Device>, Vec<Diagnostic>) {
+        if source.format == Format::Auto && sros::detect(&source.text) {
+            return sros::parse(source);
+        }
         let format = match source.format {
             Format::Auto
                 if source.text.lines().any(|l| {
@@ -48,44 +52,62 @@ impl Adapter for BuiltinAdapters {
                 return (None, diagnostics);
             }
         };
-        let mut device = Device {
-            name: Path::new(&source.name)
-                .file_stem()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&source.name)
-                .into(),
-            scope: source.scope.clone(),
-            platform: platform.into(),
-            reference: source.at(0),
-            interfaces: BTreeMap::new(),
-            peers: Vec::new(),
-            route_targets: Vec::new(),
-        };
+        let mut device = device(source, platform);
         match format {
             Format::Cli => parse_cli(source, &mut device, &mut diagnostics),
             Format::JunosSet => parse_junos(source, &mut device, &mut diagnostics),
             Format::Auto => unreachable!(),
         }
-        if device.reference.line == Some(0) {
-            diagnostics.push(Diagnostic::new(
-                "filename_identity",
-                "No configured hostname was found.",
-                vec![source.at(0)],
-            ));
-        }
-        if device.interfaces.is_empty()
-            && device.peers.is_empty()
-            && device.reference.line == Some(0)
-        {
-            diagnostics.push(Diagnostic::new(
-                "empty_inventory",
-                "No supported device facts were found.",
-                vec![source.at(0)],
-            ));
-            return (None, diagnostics);
-        }
-        (Some(device), diagnostics)
+        finish(source, device, diagnostics)
     }
+}
+
+fn device(source: &Source, platform: &str) -> Device {
+    let path = Path::new(&source.name);
+    let stem = path
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .unwrap_or(&source.name);
+    let name = if stem.starts_with("show_") {
+        path.parent()
+            .and_then(Path::file_name)
+            .and_then(|name| name.to_str())
+            .unwrap_or(stem)
+    } else {
+        stem.strip_suffix("-startup.partial").unwrap_or(stem)
+    };
+    Device {
+        name: name.into(),
+        scope: source.scope.clone(),
+        platform: platform.into(),
+        reference: source.at(0),
+        interfaces: BTreeMap::new(),
+        peers: Vec::new(),
+        route_targets: Vec::new(),
+    }
+}
+
+fn finish(
+    source: &Source,
+    device: Device,
+    mut diagnostics: Vec<Diagnostic>,
+) -> (Option<Device>, Vec<Diagnostic>) {
+    if device.reference.line == Some(0) {
+        diagnostics.push(Diagnostic::new(
+            "filename_identity",
+            "No configured hostname was found.",
+            vec![source.at(0)],
+        ));
+    }
+    if device.interfaces.is_empty() && device.peers.is_empty() && device.reference.line == Some(0) {
+        diagnostics.push(Diagnostic::new(
+            "empty_inventory",
+            "No supported device facts were found.",
+            vec![source.at(0)],
+        ));
+        return (None, diagnostics);
+    }
+    (Some(device), diagnostics)
 }
 
 fn interface<'a>(device: &'a mut Device, name: &str, reference: &SourceRef) -> &'a mut Interface {
@@ -195,6 +217,9 @@ fn parse_cli(source: &Source, device: &mut Device, diagnostics: &mut Vec<Diagnos
     let mut neighbor = None;
     let mut vrf = "";
     let mut bgp_vrf = "";
+    let mut base_bgp_vrf = "";
+    let mut ospf_vrf = None;
+    let mut ospf_passive = BTreeMap::new();
     let mut banner: Option<&str> = None;
     let mut peers = BTreeMap::new();
     for (i, raw) in source.text.lines().enumerate() {
@@ -213,7 +238,15 @@ fn parse_cli(source: &Source, device: &mut Device, diagnostics: &mut Vec<Diagnos
         if !raw.starts_with(char::is_whitespace)
             && !matches!(words[0], "exit" | "exit-address-family")
         {
-            (port_name, bgp, neighbor, vrf, bgp_vrf) = (None, None, None, "", "");
+            (
+                port_name,
+                bgp,
+                neighbor,
+                vrf,
+                bgp_vrf,
+                base_bgp_vrf,
+                ospf_vrf,
+            ) = (None, None, None, "", "", "", None);
         }
         match words.as_slice() {
             ["!", ..] => continue,
@@ -248,12 +281,20 @@ fn parse_cli(source: &Source, device: &mut Device, diagnostics: &mut Vec<Diagnos
                 bgp = asn(local);
                 if let ["vrf", name] = rest {
                     bgp_vrf = name;
+                    base_bgp_vrf = name;
                 }
+                continue;
+            }
+            ["router", "ospf", rest @ ..] => {
+                ospf_vrf = Some(match rest {
+                    ["vrf", name] | [_, "vrf", name] => *name,
+                    _ => "",
+                });
                 continue;
             }
             ["exit" | "exit-address-family"] => {
                 if words[0] == "exit-address-family" {
-                    bgp_vrf = "";
+                    bgp_vrf = base_bgp_vrf;
                 }
                 neighbor = None;
                 continue;
@@ -305,9 +346,30 @@ fn parse_cli(source: &Source, device: &mut Device, diagnostics: &mut Vec<Diagnos
                 | ["ip", "router", "ospf", _, "area", area, ..] => {
                     attribute(port, "ospf_area", area, &reference)
                 }
+                ["ip", "ospf", "area", area, ..] => attribute(port, "ospf_area", area, &reference),
+                ["ip", "ospf", "network", network] => {
+                    attribute(port, "ospf_network", network, &reference)
+                }
+                ["ip" | "ipv4", "unnumbered", from] => {
+                    attribute(port, "unnumbered", from, &reference)
+                }
+                ["ip", "ospf", "passive"] => attribute(port, "ospf_passive", "true", &reference),
+                ["no", "ip", "ospf", "passive"] => {
+                    attribute(port, "ospf_passive", "false", &reference)
+                }
                 ["description", ..] => {}
                 _ => unsupported(&words, &reference, diagnostics),
             }
+            continue;
+        }
+        if let Some(ospf_vrf) = ospf_vrf
+            && let ["passive-interface", name] | ["no", "passive-interface", name] =
+                words.as_slice()
+        {
+            ospf_passive.insert(
+                (ospf_vrf, interface_key(name)),
+                (words[0] != "no", reference),
+            );
             continue;
         }
         if let Some(local_as) = bgp {
@@ -367,6 +429,21 @@ fn parse_cli(source: &Source, device: &mut Device, diagnostics: &mut Vec<Diagnos
         }
     }
     device.peers.extend(peers.into_values());
+    for (name, port) in &mut device.interfaces {
+        if port.attributes.contains_key("ospf_area")
+            && let Some((passive, reference)) = ospf_passive
+                .get(&(port.vrf.as_str(), name.clone()))
+                .or_else(|| ospf_passive.get(&(port.vrf.as_str(), "default".to_owned())))
+                .cloned()
+        {
+            attribute(
+                port,
+                "ospf_passive",
+                if passive { "true" } else { "false" },
+                &reference,
+            );
+        }
+    }
 }
 
 fn route_target(
