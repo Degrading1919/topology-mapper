@@ -18,7 +18,8 @@ class Endpoint:
 
 
 def reconstruct(sources: list[Source], observations: list[Observation] | None = None,
-                *, adapters: dict[str, Adapter] | None = None) -> Graph:
+                *, adapters: dict[str, Adapter] | None = None,
+                builder_type: type[Reconstruction] | None = None) -> Graph:
     """Build an evidence graph. Each input name identifies one immutable text artifact."""
     graph = Graph()
     devices: dict[str, Device] = {}
@@ -41,7 +42,7 @@ def reconstruct(sources: list[Source], observations: list[Observation] | None = 
         graph.diagnostics.extend(diagnostics)
         if device:
             devices[name] = device
-    builder = Reconstruction(graph, devices)
+    builder = (builder_type or Reconstruction)(graph, devices)
     builder.inventory()
     builder.observe(observations or [])
     builder.bgp()
