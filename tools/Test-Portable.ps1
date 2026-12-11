@@ -20,8 +20,11 @@ try {
     $env:PATH = (Join-Path $env:WINDIR 'System32') + ';' + $env:WINDIR
     if ($BlockNetwork) {
         if ($env:GITHUB_ACTIONS -ne 'true') { throw 'Firewall validation is intended for a disposable CI runner.' }
-        if (Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object { -not $_.Enabled }) {
+        if (Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object Enabled -ne 'True') {
             Set-NetFirewallProfile -Profile Domain,Private,Public -Enabled True
+        }
+        if (Get-NetFirewallProfile -PolicyStore ActiveStore | Where-Object Enabled -ne 'True') {
+            throw 'One or more firewall profiles are disabled in the active policy.'
         }
         New-NetFirewallRule -DisplayName $rule -Direction Outbound -Action Block -Profile Any | Out-Null
         $blocked = $true
@@ -37,7 +40,7 @@ try {
     } else {
         & (Join-Path $root 'Build.ps1') -Test -OutputDirectory $portable
     }
-    [IO.Directory]::Move($portable, $relocated)
+    Copy-Item -LiteralPath $portable -Destination $relocated -Recurse
     $powershell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
     & $powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $relocated 'Launch.ps1') $configs -o $result
     if ($LASTEXITCODE -ne 0) { throw "Relocated launch failed: $LASTEXITCODE" }
