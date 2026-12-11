@@ -1,0 +1,2 @@
+vendor/crates/** -text
+vendor/toolchain/*.part* binary

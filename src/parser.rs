@@ -1,0 +1,527 @@
+use crate::model::*;
+use ipnet::IpNet;
+use std::{
+    collections::BTreeMap,
+    net::{IpAddr, Ipv4Addr},
+    path::Path,
+};
+
+pub struct BuiltinAdapters;
+
+impl Adapter for BuiltinAdapters {
+    fn parse(&self, source: &Source) -> (Option<Device>, Vec<Diagnostic>) {
+        let format = match source.format {
+            Format::Auto
+                if source.text.lines().any(|l| {
+                    let l = l.trim_start();
+                    [
+                        "set system host-name ",
+                        "set interfaces ",
+                        "set routing-options ",
+                        "set protocols ",
+                    ]
+                    .iter()
+                    .any(|p| l.starts_with(p))
+                }) =>
+            {
+                Format::JunosSet
+            }
+            Format::Auto
+                if source.text.lines().any(|line| {
+                    line.starts_with("hostname ") || line.starts_with("interface ")
+                }) =>
+            {
+                Format::Cli
+            }
+            format => format,
+        };
+        let mut diagnostics = Vec::new();
+        let platform = match format {
+            Format::Cli => "ios_style",
+            Format::JunosSet => "junos_set",
+            Format::Auto => {
+                diagnostics.push(Diagnostic::new(
+                    "unsupported_format",
+                    "No adapter recognized this input.",
+                    vec![source.at(0)],
+                ));
+                return (None, diagnostics);
+            }
+        };
+        let mut device = Device {
+            name: Path::new(&source.name)
+                .file_stem()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&source.name)
+                .into(),
+            scope: source.scope.clone(),
+            platform: platform.into(),
+            reference: source.at(0),
+            interfaces: BTreeMap::new(),
+            peers: Vec::new(),
+            route_targets: Vec::new(),
+        };
+        match format {
+            Format::Cli => parse_cli(source, &mut device, &mut diagnostics),
+            Format::JunosSet => parse_junos(source, &mut device, &mut diagnostics),
+            Format::Auto => unreachable!(),
+        }
+        if device.reference.line == Some(0) {
+            diagnostics.push(Diagnostic::new(
+                "filename_identity",
+                "No configured hostname was found.",
+                vec![source.at(0)],
+            ));
+        }
+        if device.interfaces.is_empty()
+            && device.peers.is_empty()
+            && device.reference.line == Some(0)
+        {
+            diagnostics.push(Diagnostic::new(
+                "empty_inventory",
+                "No supported device facts were found.",
+                vec![source.at(0)],
+            ));
+            return (None, diagnostics);
+        }
+        (Some(device), diagnostics)
+    }
+}
+
+fn interface<'a>(device: &'a mut Device, name: &str, reference: &SourceRef) -> &'a mut Interface {
+    device
+        .interfaces
+        .entry(interface_key(name))
+        .or_insert_with(|| Interface {
+            name: name.into(),
+            reference: reference.clone(),
+            ..Interface::default()
+        })
+}
+
+fn attribute(port: &mut Interface, key: &str, value: &str, reference: &SourceRef) {
+    port.attributes.insert(
+        key.into(),
+        Fact {
+            value: value.into(),
+            reference: reference.clone(),
+        },
+    );
+}
+
+fn address(
+    port: &mut Interface,
+    input: &str,
+    mask: Option<&str>,
+    reference: &SourceRef,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    let parsed = if input.contains('/') {
+        input.parse::<IpNet>().ok()
+    } else {
+        input
+            .parse::<Ipv4Addr>()
+            .ok()
+            .zip(mask.and_then(|s| s.parse::<Ipv4Addr>().ok()))
+            .and_then(|(ip, mask)| {
+                ipnet::ip_mask_to_prefix(mask.into())
+                    .ok()
+                    .and_then(|len| IpNet::new(ip.into(), len).ok())
+            })
+    };
+    if let Some(net) = parsed {
+        if !port
+            .addresses
+            .iter()
+            .any(|a| a.ip == net.addr() && a.prefix_len == net.prefix_len())
+        {
+            port.addresses.push(Address {
+                ip: net.addr(),
+                prefix_len: net.prefix_len(),
+                reference: reference.clone(),
+            });
+        }
+    } else {
+        diagnostics.push(Diagnostic::new(
+            "invalid_address",
+            "Address or prefix is dynamic or unsupported.",
+            vec![reference.clone()],
+        ));
+    }
+}
+
+fn asn(input: &str) -> Option<u32> {
+    if let Some((high, low)) = input.split_once('.') {
+        return Some((high.parse::<u16>().ok()? as u32) << 16 | low.parse::<u16>().ok()? as u32);
+    }
+    input.parse().ok()
+}
+
+fn unsupported(words: &[&str], reference: &SourceRef, diagnostics: &mut Vec<Diagnostic>) {
+    if let Some(keyword) = words.iter().find(|&&w| {
+        matches!(
+            w,
+            "route-target"
+                | "nat"
+                | "isis"
+                | "ospf"
+                | "bgp"
+                | "neighbor"
+                | "evpn"
+                | "vxlan"
+                | "ipsec"
+                | "l2vpn"
+                | "mpls"
+                | "apply-groups"
+                | "address"
+                | "switchport"
+                | "tunnel"
+                | "vrf"
+                | "routing-instances"
+                | "unnumbered"
+        )
+    }) {
+        diagnostics.push(Diagnostic::new(
+            "unmodeled_syntax",
+            format!("Unsupported statement containing {keyword}."),
+            vec![reference.clone()],
+        ));
+    }
+}
+
+fn parse_cli(source: &Source, device: &mut Device, diagnostics: &mut Vec<Diagnostic>) {
+    let mut port_name = None;
+    let mut bgp = None;
+    let mut neighbor = None;
+    let mut vrf = "";
+    let mut bgp_vrf = "";
+    let mut banner: Option<&str> = None;
+    let mut peers = BTreeMap::new();
+    for (i, raw) in source.text.lines().enumerate() {
+        let reference = source.at(i + 1);
+        let line = raw.trim();
+        if let Some(marker) = banner {
+            if line.contains(marker) {
+                banner = None;
+            }
+            continue;
+        }
+        if line.is_empty() || line.starts_with(['#']) || line.starts_with("!!") {
+            continue;
+        }
+        let words: Vec<_> = line.split_whitespace().collect();
+        if !raw.starts_with(char::is_whitespace)
+            && !matches!(words[0], "exit" | "exit-address-family")
+        {
+            (port_name, bgp, neighbor, vrf, bgp_vrf) = (None, None, None, "", "");
+        }
+        match words.as_slice() {
+            ["!", ..] => continue,
+            ["banner", _, text, ..] => {
+                let marker_end = if text.starts_with('^') && text.len() > 1 {
+                    2
+                } else {
+                    1
+                };
+                if let Some(marker) = text.get(..marker_end) {
+                    let body = line.splitn(3, char::is_whitespace).nth(2).unwrap_or(text);
+                    if body.matches(marker).count() < 2 {
+                        banner = Some(marker);
+                    }
+                }
+                continue;
+            }
+            ["hostname", name] => {
+                device.name = (*name).into();
+                device.reference = reference;
+                continue;
+            }
+            ["interface", name, rest @ ..] => {
+                port_name = Some(*name);
+                let port = interface(device, name, &reference);
+                if let ["vrf", name] = rest {
+                    port.vrf = (*name).into();
+                }
+                continue;
+            }
+            ["router", "bgp", local, rest @ ..] => {
+                bgp = asn(local);
+                if let ["vrf", name] = rest {
+                    bgp_vrf = name;
+                }
+                continue;
+            }
+            ["exit" | "exit-address-family"] => {
+                if words[0] == "exit-address-family" {
+                    bgp_vrf = "";
+                }
+                neighbor = None;
+                continue;
+            }
+            _ => {}
+        }
+        if let Some(name) = port_name {
+            let port = interface(device, name, &reference);
+            match words.as_slice() {
+                ["ip" | "ipv4" | "ipv6", "address", value, rest @ ..] => {
+                    address(port, value, rest.first().copied(), &reference, diagnostics)
+                }
+                ["no", family @ ("ip" | "ipv4" | "ipv6"), "address"] => port
+                    .addresses
+                    .retain(|a| a.ip.is_ipv6() != (*family == "ipv6")),
+                ["shutdown"] => port.disabled = true,
+                ["no", "shutdown"] => port.disabled = false,
+                ["vrf", "member" | "forwarding", name]
+                | ["ip", "vrf", "forwarding", name]
+                | ["vrf", name] => {
+                    port.vrf = (*name).into();
+                    attribute(port, "vrf", name, &reference);
+                }
+                ["encapsulation", "dot1q", tag, ..] => attribute(port, "dot1q", tag, &reference),
+                [
+                    "tunnel",
+                    key @ ("source" | "destination" | "mode" | "vrf"),
+                    value,
+                    ..,
+                ] => attribute(port, &format!("tunnel_{key}"), value, &reference),
+                ["tunnel", "protection", "ipsec", ..] => {
+                    attribute(port, "ipsec", "configured", &reference)
+                }
+                ["switchport", "mode", mode] => {
+                    attribute(port, "switchport_mode", mode, &reference)
+                }
+                ["switchport", "access", "vlan", vlan] => {
+                    attribute(port, "access_vlan", vlan, &reference)
+                }
+                ["no", "switchport"] => attribute(port, "switchport_disabled", "true", &reference),
+                ["ip", "nat", mode @ ("inside" | "outside")] => {
+                    attribute(port, "nat_role", mode, &reference)
+                }
+                ["mpls", "ip"] => attribute(port, "mpls", "enabled", &reference),
+                ["no", "mpls", "ip"] => {
+                    port.attributes.remove("mpls");
+                }
+                ["ip", "ospf", _, "area", area, ..]
+                | ["ip", "router", "ospf", _, "area", area, ..] => {
+                    attribute(port, "ospf_area", area, &reference)
+                }
+                ["description", ..] => {}
+                _ => unsupported(&words, &reference, diagnostics),
+            }
+            continue;
+        }
+        if let Some(local_as) = bgp {
+            let options = match words.as_slice() {
+                ["vrf", name]
+                | ["address-family", _, "vrf", name]
+                | ["address-family", _, _, "vrf", name] => {
+                    bgp_vrf = name;
+                    neighbor = None;
+                    continue;
+                }
+                ["neighbor", ip, options @ ..] => {
+                    neighbor = ip.parse::<IpAddr>().ok();
+                    options
+                }
+                ["remote-as" | "local-as" | "update-source" | "shutdown", ..] => words.as_slice(),
+                _ => continue,
+            };
+            if let Some(ip) = neighbor {
+                let peer = peers.entry((bgp_vrf, ip)).or_insert_with(|| Peer {
+                    vrf: bgp_vrf.into(),
+                    neighbor: ip,
+                    local_as,
+                    remote_as: None,
+                    local_source: None,
+                    disabled: false,
+                    references: Vec::new(),
+                });
+                peer.references.push(reference);
+                match options {
+                    ["remote-as", value, ..] => peer.remote_as = asn(value),
+                    ["local-as", value, ..] => {
+                        if let Some(value) = asn(value) {
+                            peer.local_as = value;
+                        }
+                    }
+                    ["update-source", value, ..] => peer.local_source = Some((*value).into()),
+                    ["shutdown", ..] => peer.disabled = true,
+                    _ => {}
+                }
+            } else {
+                unsupported(&words, &reference, diagnostics);
+            }
+            continue;
+        }
+        match words.as_slice() {
+            ["vrf", "definition" | "instance" | "context", name] | ["ip", "vrf", name] => {
+                vrf = name
+            }
+            [
+                "route-target",
+                direction @ ("import" | "export" | "both"),
+                value,
+                ..,
+            ] if !vrf.is_empty() => route_target(device, vrf, direction, value, reference),
+            _ => unsupported(&words, &reference, diagnostics),
+        }
+    }
+    device.peers.extend(peers.into_values());
+}
+
+fn route_target(
+    device: &mut Device,
+    vrf: &str,
+    direction: &str,
+    value: &str,
+    reference: SourceRef,
+) {
+    device.route_targets.push(RouteTarget {
+        vrf: vrf.into(),
+        value: value.trim_start_matches("target:").into(),
+        import: direction != "export",
+        export: direction != "import",
+        reference,
+    });
+}
+
+#[derive(Default)]
+struct Group<'a> {
+    local_as: Option<u32>,
+    remote_as: Option<u32>,
+    source: Option<&'a str>,
+    internal: bool,
+    facts: Vec<SourceRef>,
+    neighbors: BTreeMap<IpAddr, Group<'a>>,
+}
+
+fn parse_junos(source: &Source, device: &mut Device, diagnostics: &mut Vec<Diagnostic>) {
+    let mut groups = BTreeMap::<(&str, &str), Group<'_>>::new();
+    let mut local_as = BTreeMap::new();
+    for (i, raw) in source.text.lines().enumerate() {
+        let reference = source.at(i + 1);
+        let words: Vec<_> = raw.split_whitespace().collect();
+        let (vrf, path) = match words.as_slice() {
+            ["set", "routing-instances", vrf, tail @ ..] => (*vrf, tail),
+            ["set", tail @ ..] => ("", tail),
+            _ => continue,
+        };
+        match path {
+            ["system", "host-name", name] => {
+                device.name = name.trim_matches('"').into();
+                device.reference = reference;
+            }
+            ["interfaces", name, tail @ ..] => {
+                let parent = interface(device, name, &reference);
+                let mut port = parent;
+                let statements = if let ["unit", unit, statements @ ..] = tail {
+                    let full = format!("{name}.{unit}");
+                    port = interface(device, &full, &reference);
+                    attribute(port, "parent", name, &reference);
+                    statements
+                } else {
+                    tail
+                };
+                match statements {
+                    ["disable"] => port.disabled = true,
+                    ["family", "inet" | "inet6", "address", prefix, ..] => {
+                        address(port, prefix, None, &reference, diagnostics)
+                    }
+                    ["vlan-id", tag] => attribute(port, "dot1q", tag, &reference),
+                    ["tunnel", key @ ("source" | "destination"), value, ..] => {
+                        attribute(port, &format!("tunnel_{key}"), value, &reference)
+                    }
+                    _ => unsupported(statements, &reference, diagnostics),
+                }
+            }
+            ["interface", name] if !vrf.is_empty() => {
+                let port = interface(device, name, &reference);
+                port.vrf = vrf.into();
+                attribute(port, "vrf", vrf, &reference);
+            }
+            ["vrf-target", value] if !vrf.is_empty() => {
+                route_target(device, vrf, "both", value, reference)
+            }
+            ["vrf-target", direction @ ("import" | "export"), value] if !vrf.is_empty() => {
+                route_target(device, vrf, direction, value, reference)
+            }
+            ["routing-options", "autonomous-system", value, ..] => {
+                local_as.insert(vrf, asn(value));
+            }
+            ["protocols", "bgp", "group", name, settings @ ..] => {
+                let group = groups.entry((vrf, name)).or_default();
+                let facts = if let ["neighbor", value, opts @ ..] = settings {
+                    let Ok(ip) = value.parse() else {
+                        unsupported(path, &reference, diagnostics);
+                        continue;
+                    };
+                    (group.neighbors.entry(ip).or_default(), opts)
+                } else {
+                    (group, settings)
+                };
+                facts.0.facts.push(reference);
+                match facts.1 {
+                    ["local-address", value, ..] => facts.0.source = Some(value),
+                    ["peer-as", value, ..] => facts.0.remote_as = asn(value),
+                    ["local-as", value, ..] => facts.0.local_as = asn(value),
+                    ["type", "internal"] => facts.0.internal = true,
+                    _ => {}
+                }
+            }
+            ["protocols", "mpls", "interface", name, ..] if *name != "all" => {
+                attribute(
+                    interface(device, name, &reference),
+                    "mpls",
+                    "enabled",
+                    &reference,
+                );
+            }
+            [
+                "protocols",
+                "ospf",
+                "area",
+                area,
+                "interface",
+                name,
+                rest @ ..,
+            ] if *name != "all" => {
+                let port = interface(device, name, &reference);
+                attribute(port, "ospf_area", area, &reference);
+                if matches!(rest, ["passive" | "disable", ..]) {
+                    attribute(port, "ospf_passive", "true", &reference);
+                }
+            }
+            _ => unsupported(path, &reference, diagnostics),
+        }
+    }
+    for ((vrf, _), group) in groups {
+        for (ip, entry) in group.neighbors {
+            let local = entry
+                .local_as
+                .or(group.local_as)
+                .or_else(|| local_as.get(vrf).copied().flatten())
+                .or_else(|| local_as.get("").copied().flatten());
+            let Some(local_as) = local else {
+                diagnostics.push(Diagnostic::new(
+                    "missing_local_as",
+                    format!("Could not resolve local AS for {ip}."),
+                    entry.facts,
+                ));
+                continue;
+            };
+            device.peers.push(Peer {
+                vrf: vrf.into(),
+                neighbor: ip,
+                local_as,
+                remote_as: entry.remote_as.or(group.remote_as).or(if group.internal {
+                    Some(local_as)
+                } else {
+                    None
+                }),
+                local_source: entry.source.or(group.source).map(str::to_owned),
+                disabled: false,
+                references: [entry.facts.as_slice(), &group.facts].concat(),
+            });
+        }
+    }
+}
