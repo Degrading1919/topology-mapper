@@ -15,3 +15,13 @@ Upstream release metadata is available at
 https://static.rust-lang.org/dist/channel-rust-1.92.0.toml. The downloaded
 upstream components were verified by rustup when preparing the archive. rustup
 does not participate in project builds.
+
+Source for the redistributed tools is available from their upstream releases:
+
+- [Rust 1.92.0 source archive](https://static.rust-lang.org/dist/rustc-1.92.0-src.tar.xz) and [build definitions](https://github.com/rust-lang/rust/tree/1.92.0/src/ci).
+- [MinGW-Builds 14.1.0, runtime 12.0.0, revision 0](https://github.com/niXman/mingw-builds-binaries/releases/tag/14.1.0-rt_v12-rev0), with [build scripts and patches](https://github.com/niXman/mingw-builds).
+- [GCC 14.1.0 source](https://gcc.gnu.org/pub/gcc/releases/gcc-14.1.0/), [Binutils 2.42 source](https://ftp.gnu.org/gnu/binutils/), and [MinGW-w64 12.0.0 source](https://sourceforge.net/projects/mingw-w64/files/mingw-w64/mingw-w64-release/).
+
+These references identify the upstream tool sources. The project build uses
+only the vendored artifacts. The archive retains Rust's copyright inventory,
+the text of applicable licenses, and the GCC runtime exception.

@@ -1,6 +1,17 @@
 # Reconstruction validation
 
-This report records measurements for the Python prototype. The Rust engine has its own tests and requires separate scoring against the public corpus.
+## Rust reproduction
+
+The Rust engine independently ran the same 12 public labs listed in the prior holdout split using configuration files as the sole engine input. It matched 44 of 55 documented cables, with one unmatched prediction. This is 97.8% precision and 80.0% recall for the routed-candidate-to-wire projection used here. Because the split had been evaluated with Python, treat this Rust run as a migration cross-check rather than a new blind evaluation. The Rust generated ring tests separately check all 75 expected routed adjacencies across three mixed-vendor sizes.
+
+To reproduce the Rust bench using the local corpus below, run the ignored integration test from a Rust development shell. The normal portable build does not need the corpus or Git.
+
+~~~powershell
+$env:TOPOLOGY_LAB_REPO = (Resolve-Path ../topology-mapper-lab-validation).Path
+cargo test --frozen --test public_corpus -- --ignored --nocapture
+~~~
+
+## Python prototype
 
 ## Measured results
 

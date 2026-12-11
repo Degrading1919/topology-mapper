@@ -78,9 +78,10 @@ try {
     $licenses = Join-Path $output 'licenses'
     [IO.Directory]::CreateDirectory($licenses) | Out-Null
     Copy-Item -LiteralPath (Join-Path $toolchain 'share\doc\rust') -Destination $licenses -Recurse -Force
+    Copy-Item -LiteralPath (Join-Path $vendor 'README.md') -Destination (Join-Path $licenses 'build-toolchain.md') -Force
     $crateLicenses = Join-Path $licenses 'crates'
     foreach ($crate in Get-ChildItem -LiteralPath (Join-Path $root 'vendor\crates') -Directory) {
-        $notices = @(Get-ChildItem -LiteralPath $crate.FullName -File | Where-Object Name -Match '^(LICENSE|COPYING|NOTICE|COPYRIGHT)')
+        $notices = @(Get-ChildItem -LiteralPath $crate.FullName -File | Where-Object Name -Match '^(LICENSE|UNLICENSE|COPYING|NOTICE|COPYRIGHT)')
         if ($notices.Count -eq 0) { throw "No vendored license files in $($crate.Name)." }
         $destination = Join-Path $crateLicenses $crate.Name
         [IO.Directory]::CreateDirectory($destination) | Out-Null
