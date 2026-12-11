@@ -65,7 +65,9 @@ try {
     Push-Location -LiteralPath $root
     try {
         if ($Test) {
-            & $cargo test --frozen --target $manifest.target
+            # Exercise the production profile and reuse its dependency build
+            # for the portable executable.
+            & $cargo test --frozen --release --target $manifest.target
             if ($LASTEXITCODE -ne 0) { throw "Engine tests failed: $LASTEXITCODE" }
         }
         & $cargo build --frozen --release --target $manifest.target
