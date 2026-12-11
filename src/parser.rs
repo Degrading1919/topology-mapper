@@ -6,6 +6,7 @@ use std::{
     path::Path,
 };
 mod sros;
+mod wan;
 
 pub struct BuiltinAdapters;
 
@@ -13,6 +14,19 @@ impl Adapter for BuiltinAdapters {
     fn parse(&self, source: &Source) -> (Option<Device>, Vec<Diagnostic>) {
         if source.format == Format::Auto && sros::detect(&source.text) {
             return sros::parse(source);
+        }
+        if source.format == Format::Auto
+            && source.text.lines().map(str::trim).any(|line| {
+                matches!(
+                    line,
+                    "system {" | "interfaces {" | "routing-instances {" | "security {"
+                )
+            })
+        {
+            let mut device = device(source, "junos_hierarchical");
+            let mut diagnostics = Vec::new();
+            parse_junos(source, &mut device, &mut diagnostics, true);
+            return finish(source, device, diagnostics);
         }
         let format = match source.format {
             Format::Auto
@@ -55,7 +69,7 @@ impl Adapter for BuiltinAdapters {
         let mut device = device(source, platform);
         match format {
             Format::Cli => parse_cli(source, &mut device, &mut diagnostics),
-            Format::JunosSet => parse_junos(source, &mut device, &mut diagnostics),
+            Format::JunosSet => parse_junos(source, &mut device, &mut diagnostics, false),
             Format::Auto => unreachable!(),
         }
         finish(source, device, diagnostics)
@@ -222,6 +236,7 @@ fn parse_cli(source: &Source, device: &mut Device, diagnostics: &mut Vec<Diagnos
     let mut ospf_passive = BTreeMap::new();
     let mut banner: Option<&str> = None;
     let mut peers = BTreeMap::new();
+    let mut wan = wan::CliWan::default();
     for (i, raw) in source.text.lines().enumerate() {
         let reference = source.at(i + 1);
         let line = raw.trim();
@@ -235,6 +250,12 @@ fn parse_cli(source: &Source, device: &mut Device, diagnostics: &mut Vec<Diagnos
             continue;
         }
         let words: Vec<_> = line.split_whitespace().collect();
+        wan.parse(
+            &words,
+            raw.starts_with(char::is_whitespace),
+            &reference,
+            port_name,
+        );
         if !raw.starts_with(char::is_whitespace)
             && !matches!(words[0], "exit" | "exit-address-family")
         {
@@ -319,14 +340,21 @@ fn parse_cli(source: &Source, device: &mut Device, diagnostics: &mut Vec<Diagnos
                     attribute(port, "vrf", name, &reference);
                 }
                 ["encapsulation", "dot1q", tag, ..] => attribute(port, "dot1q", tag, &reference),
+                ["tunnel", "mode", mode @ ("gre" | "ipsec"), transport, ..] => attribute(
+                    port,
+                    "tunnel_mode",
+                    &format!("{mode} {transport}"),
+                    &reference,
+                ),
                 [
                     "tunnel",
-                    key @ ("source" | "destination" | "mode" | "vrf"),
+                    key @ ("source" | "destination" | "mode" | "vrf" | "key"),
                     value,
                     ..,
                 ] => attribute(port, &format!("tunnel_{key}"), value, &reference),
-                ["tunnel", "protection", "ipsec", ..] => {
-                    attribute(port, "ipsec", "configured", &reference)
+                ["tunnel", "protection", "ipsec", "profile", name, ..] => {
+                    attribute(port, "ipsec", "configured", &reference);
+                    attribute(port, "tunnel_ipsec_profile", name, &reference)
                 }
                 ["switchport", "mode", mode] => {
                     attribute(port, "switchport_mode", mode, &reference)
@@ -337,6 +365,17 @@ fn parse_cli(source: &Source, device: &mut Device, diagnostics: &mut Vec<Diagnos
                 ["no", "switchport"] => attribute(port, "switchport_disabled", "true", &reference),
                 ["ip", "nat", mode @ ("inside" | "outside")] => {
                     attribute(port, "nat_role", mode, &reference)
+                }
+                ["ip", "nhrp", "nhs", overlay] if overlay.parse::<IpAddr>().is_ok() => attribute(
+                    port,
+                    &format!("nhrp_nhs:{overlay}"),
+                    "configured",
+                    &reference,
+                ),
+                ["ip", "nhrp", "map", overlay, underlay]
+                    if overlay.parse::<IpAddr>().is_ok() && underlay.parse::<IpAddr>().is_ok() =>
+                {
+                    attribute(port, &format!("nhrp_map:{overlay}"), underlay, &reference)
                 }
                 ["mpls", "ip"] => attribute(port, "mpls", "enabled", &reference),
                 ["no", "mpls", "ip"] => {
@@ -429,6 +468,7 @@ fn parse_cli(source: &Source, device: &mut Device, diagnostics: &mut Vec<Diagnos
         }
     }
     device.peers.extend(peers.into_values());
+    wan.finish(device, diagnostics);
     for (name, port) in &mut device.interfaces {
         if port.attributes.contains_key("ospf_area")
             && let Some((passive, reference)) = ospf_passive
@@ -472,17 +512,42 @@ struct Group<'a> {
     neighbors: BTreeMap<IpAddr, Group<'a>>,
 }
 
-fn parse_junos(source: &Source, device: &mut Device, diagnostics: &mut Vec<Diagnostic>) {
+fn parse_junos(
+    source: &Source,
+    device: &mut Device,
+    diagnostics: &mut Vec<Diagnostic>,
+    hierarchical: bool,
+) {
     let mut groups = BTreeMap::<(&str, &str), Group<'_>>::new();
     let mut local_as = BTreeMap::new();
-    for (i, raw) in source.text.lines().enumerate() {
-        let reference = source.at(i + 1);
-        let words: Vec<_> = raw.split_whitespace().collect();
+    let mut wan = wan::JunosWan::default();
+    let mut records = Vec::new();
+    if hierarchical {
+        sros::commands(
+            source,
+            false,
+            |words, line| {
+                if !words.contains(&"inactive:") && !words.contains(&"replace:") {
+                    records.push((words.to_vec(), line));
+                }
+            },
+            diagnostics,
+        );
+    } else {
+        records.extend(source.text.lines().enumerate().filter_map(|(i, raw)| {
+            let raw = raw.trim_start().strip_prefix("set ")?;
+            Some((raw.split_whitespace().collect::<Vec<_>>(), i + 1))
+        }));
+    }
+    for (words, line) in records {
+        let reference = source.at(line);
         let (vrf, path) = match words.as_slice() {
-            ["set", "routing-instances", vrf, tail @ ..] => (*vrf, tail),
-            ["set", tail @ ..] => ("", tail),
-            _ => continue,
+            ["routing-instances", vrf, tail @ ..] => (*vrf, tail),
+            tail => ("", tail),
         };
+        if wan.parse(path, &reference) {
+            continue;
+        }
         match path {
             ["system", "host-name", name] => {
                 device.name = name.trim_matches('"').into();
@@ -571,6 +636,7 @@ fn parse_junos(source: &Source, device: &mut Device, diagnostics: &mut Vec<Diagn
             _ => unsupported(path, &reference, diagnostics),
         }
     }
+    wan.finish(device, diagnostics);
     for ((vrf, _), group) in groups {
         for (ip, entry) in group.neighbors {
             let local = entry

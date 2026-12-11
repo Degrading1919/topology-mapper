@@ -10,6 +10,14 @@ pub(crate) struct Key<'a>(&'a str, &'a str);
 type Pairs<'a> = BTreeMap<(Key<'a>, Key<'a>), Vec<SourceRef>>;
 type DirectPairs<'a> = BTreeMap<(Key<'a>, Key<'a>, IpNet), Vec<SourceRef>>;
 
+struct TunnelIntent<'a> {
+    key: Key<'a>,
+    source: Key<'a>,
+    remote: IpAddr,
+    locals: BTreeMap<IpAddr, Vec<SourceRef>>,
+    refs: Vec<SourceRef>,
+}
+
 pub(crate) struct Rules<'a> {
     devices: &'a BTreeMap<String, Device>,
     owners: BTreeMap<IpAddr, Vec<(Key<'a>, &'a Address)>>,
@@ -18,6 +26,32 @@ pub(crate) struct Rules<'a> {
 
 fn property<'a>(port: &'a Interface, name: &str) -> Option<&'a str> {
     port.attributes.get(name).map(|fact| fact.value.as_str())
+}
+
+fn tunnel(port: &Interface) -> bool {
+    port.attributes.contains_key("tunnel_source")
+        || port.attributes.contains_key("tunnel_destination")
+        || port.attributes.contains_key("tunnel_mode")
+        || port.attributes.contains_key("tunnel_peer_unresolved")
+}
+
+fn tunnel_protocol(port: &Interface) -> &str {
+    property(port, "tunnel_mode")
+        .and_then(|mode| mode.split_whitespace().next())
+        .unwrap_or("gre")
+}
+
+fn lan_attachment(port: &Interface) -> bool {
+    let key = interface_key(&port.name);
+    property(port, "nat_role") == Some("inside")
+        || property(port, "switchport_mode") == Some("access")
+        || property(port, "record_kind") == Some("bridge")
+        || property(port, "vxlan_vlan").is_some()
+        || ["vlan", "irb", "bdi", "bvi"].iter().any(|prefix| {
+            key.strip_prefix(prefix).is_some_and(|suffix| {
+                suffix.starts_with(|ch: char| ch.is_ascii_digit() || ch == '.')
+            })
+        })
 }
 
 fn ordered<'a>(a: Key<'a>, b: Key<'a>) -> (Key<'a>, Key<'a>) {
@@ -156,14 +190,19 @@ impl<'a> Rules<'a> {
     }
 
     fn actual_port(&self, supplied: &Port) -> Option<Key<'a>> {
-        let [device] = self
-            .names
-            .get(&supplied.device.to_ascii_lowercase())?
-            .as_slice()
-        else {
-            return None;
+        let device = if let Some((id, _)) = self.devices.get_key_value(&supplied.device) {
+            id.as_str()
+        } else {
+            let [id] = self
+                .names
+                .get(&supplied.device.to_ascii_lowercase())?
+                .as_slice()
+            else {
+                return None;
+            };
+            *id
         };
-        let interfaces = &self.devices[*device].interfaces;
+        let interfaces = &self.devices[device].interfaces;
         let (name, _) = interfaces
             .get_key_value(&interface_key(&supplied.interface))
             .or_else(|| {
@@ -406,10 +445,39 @@ impl<'a> Rules<'a> {
 
     fn tag(&self, key: Key<'_>) -> String {
         let port = self.port(key);
-        if property(port, "tunnel_destination").is_some() {
+        if tunnel(port) {
             return "overlay".into();
         }
         property(port, "dot1q").map_or_else(|| "untagged".into(), |tag| format!("dot1q:{tag}"))
+    }
+
+    fn local_membership(
+        &self,
+        key: Key<'_>,
+        prefix: IpNet,
+        address: &Address,
+        output: &mut Vec<Relationship>,
+        declared: bool,
+    ) {
+        let port = self.port(key);
+        let identity = serde_json::to_string(&[key.0, key.1]).expect("string pair is serializable");
+        output.push(edge(
+            RelationshipKind::PrefixMembership,
+            endpoint(key),
+            Endpoint::PrefixSegment {
+                scope: format!("@attachment/{identity}"),
+                vrf: port.vrf.clone(),
+                encapsulation: self.tag(key),
+                prefix: prefix.to_string(),
+            },
+            if declared {
+                Status::Configured
+            } else {
+                Status::Candidate
+            },
+            "local_prefix_attachment",
+            [address.reference.clone(), port.reference.clone()],
+        ));
     }
 
     pub(crate) fn connected(
@@ -424,11 +492,23 @@ impl<'a> Rules<'a> {
         let mut ports = BTreeMap::<Key<'_>, BTreeMap<IpNet, &Address>>::new();
         let mut children = BTreeMap::<Key<'_>, Vec<Key<'_>>>::new();
         for (device_id, device) in self.devices {
+            let transport: Vec<_> = device
+                .interfaces
+                .values()
+                .filter_map(|port| property(port, "tunnel_source"))
+                .collect();
+            let payload_contexts: BTreeSet<_> = device
+                .interfaces
+                .values()
+                .filter(|port| tunnel(port))
+                .map(|port| port.vrf.as_str())
+                .collect();
             for (name, port) in &device.interfaces {
                 let key = Key(device_id, name);
                 if !self.enabled(key)
                     || name.starts_with("loopback")
                     || property(port, "loopback") == Some("true")
+                    || tunnel(port)
                 {
                     continue;
                 }
@@ -461,6 +541,20 @@ impl<'a> Rules<'a> {
                             "An interface has multiple addresses in one prefix.",
                             vec![previous.reference.clone(), address.reference.clone()],
                         ));
+                    }
+                    let declared = lan_attachment(port);
+                    let gateway_local = payload_contexts.contains(port.vrf.as_str())
+                        && property(port, "nat_role") != Some("outside")
+                        && !transport.iter().any(|source| {
+                            interface_key(source) == *name
+                                || port
+                                    .addresses
+                                    .iter()
+                                    .any(|addr| source.parse::<IpAddr>().ok() == Some(addr.ip))
+                        });
+                    if declared || gateway_local {
+                        self.local_membership(key, net, address, output, declared);
+                        continue;
                     }
                     groups
                         .entry((&device.scope, &port.vrf, self.tag(key), net))
@@ -615,7 +709,7 @@ impl<'a> Rules<'a> {
                 );
             }
         }
-        for ((scope, vrf, encapsulation, prefix), members) in groups {
+        for ((_, _, _, prefix), members) in groups {
             if members
                 .keys()
                 .map(|key| key.0)
@@ -672,25 +766,8 @@ impl<'a> Rules<'a> {
                     continue;
                 }
             }
-            let segment = Endpoint::PrefixSegment {
-                scope: scope.into(),
-                vrf: vrf.into(),
-                encapsulation,
-                prefix: prefix.to_string(),
-            };
             for (port, address) in members {
-                output.push(edge(
-                    RelationshipKind::PrefixMembership,
-                    endpoint(port),
-                    segment.clone(),
-                    if ambiguous {
-                        Status::Ambiguous
-                    } else {
-                        Status::Candidate
-                    },
-                    "shared_prefix",
-                    [address.reference.clone()],
-                ));
+                self.local_membership(port, prefix, address, output, false);
             }
         }
     }
@@ -768,45 +845,76 @@ impl<'a> Rules<'a> {
         }
     }
 
-    pub(crate) fn tunnels(&self, output: &mut Vec<Relationship>) {
-        let mut pairs = BTreeMap::<(IpAddr, IpAddr), Vec<(Key<'_>, Vec<SourceRef>)>>::new();
+    pub(crate) fn tunnels(
+        &self,
+        output: &mut Vec<Relationship>,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        let observed_transport: BTreeSet<_> = output
+            .iter()
+            .filter(|edge| {
+                edge.kind == RelationshipKind::RoutedAdjacency
+                    && edge.status == Status::Inferred
+                    && edge.rule == "wire_and_connected_prefix"
+            })
+            .filter_map(|edge| {
+                let Endpoint::Interface {
+                    device: a,
+                    interface: x,
+                } = &edge.a
+                else {
+                    return None;
+                };
+                let Endpoint::Interface {
+                    device: b,
+                    interface: y,
+                } = &edge.b
+                else {
+                    return None;
+                };
+                let (a_id, a_device) = self.devices.get_key_value(a)?;
+                let (b_id, b_device) = self.devices.get_key_value(b)?;
+                let (x, _) = a_device.interfaces.get_key_value(x)?;
+                let (y, _) = b_device.interfaces.get_key_value(y)?;
+                Some(ordered(Key(a_id, x), Key(b_id, y)))
+            })
+            .collect();
+        let mut intents = Vec::<TunnelIntent<'_>>::new();
         for (device_id, device) in self.devices {
+            let aliases: Vec<_> = device
+                .interfaces
+                .values()
+                .filter_map(|record| {
+                    let from = property(record, "nat_original")?.parse::<IpAddr>().ok()?;
+                    let to = record.attributes.get("nat_translated")?;
+                    Some((
+                        record.vrf.as_str(),
+                        from,
+                        to.value.parse::<IpAddr>().ok()?,
+                        to.reference.clone(),
+                    ))
+                })
+                .collect();
             for (name, interface) in &device.interfaces {
                 let key = Key(device_id, name);
-                if !self.enabled(key) {
+                if !self.enabled(key) || !tunnel(interface) {
                     continue;
                 }
-                let Some(destination) = property(interface, "tunnel_destination")
-                    .and_then(|s| s.parse::<IpAddr>().ok())
-                else {
-                    continue;
-                };
-                let vrf = property(interface, "tunnel_vrf").unwrap_or("");
-                let source = property(interface, "tunnel_source");
-                let mut refs = interface
+                let mut refs: Vec<_> = interface
                     .attributes
                     .iter()
                     .filter(|(name, _)| name.starts_with("tunnel_"))
                     .map(|(_, fact)| fact.reference.clone())
-                    .collect::<Vec<_>>();
-                let mut local = BTreeMap::new();
-                for (&addr, owners) in &self.owners {
-                    if addr.is_ipv4() != destination.is_ipv4() {
-                        continue;
-                    }
-                    for &(port, address) in owners {
-                        if port.0 == key.0
-                            && port != key
-                            && self.port(port).vrf == vrf
-                            && source.is_some_and(|s| {
-                                s.parse::<IpAddr>()
-                                    .map_or_else(|_| interface_key(s) == port.1, |ip| ip == addr)
-                            })
-                        {
-                            local.insert((port, addr), address);
-                        }
-                    }
-                }
+                    .collect();
+                let Some(destination) = property(interface, "tunnel_destination")
+                    .and_then(|s| s.parse::<IpAddr>().ok())
+                else {
+                    diagnostics.push(Diagnostic::new("unresolved_tunnel_peer",
+                        "Tunnel remote endpoint is dynamic, non-IP, or absent in the supplied configuration.", refs));
+                    continue;
+                };
+                let vrf = property(interface, "tunnel_vrf").unwrap_or("");
+                let local = self.tunnel_sources(key, destination.is_ipv4());
                 if local.len() != 1 {
                     output.push(self.tunnel_reference(
                         key,
@@ -827,36 +935,285 @@ impl<'a> Rules<'a> {
                     "resolved_local_source",
                     refs.clone(),
                 ));
-                pairs
-                    .entry((local_ip, destination))
-                    .or_default()
-                    .push((key, refs));
+                let mut locals = BTreeMap::from([(local_ip, Vec::new())]);
+                if tunnel_protocol(interface) == "ipsec" {
+                    for (nat_vrf, original, translated, reference) in &aliases {
+                        if *nat_vrf == vrf && *original == local_ip && *translated != local_ip {
+                            locals
+                                .entry(*translated)
+                                .or_default()
+                                .push(reference.clone());
+                        }
+                    }
+                }
+                intents.push(TunnelIntent {
+                    key,
+                    source: transport,
+                    remote: destination,
+                    locals,
+                    refs,
+                });
             }
         }
-        for (&(from, to), entries) in &pairs {
-            let opposite = pairs.get(&(to, from));
-            if let ([(a, refs)], Some([(b, remote_refs)])) =
-                (entries.as_slice(), opposite.map(Vec::as_slice))
-            {
-                let x = property(self.port(*a), "tunnel_mode");
-                let y = property(self.port(*b), "tunnel_mode");
-                if a.0 != b.0 && (x.is_none() || y.is_none() || x == y) {
-                    if from < to {
-                        output.push(edge(
-                            RelationshipKind::Tunnel,
-                            endpoint(*a),
-                            endpoint(*b),
-                            Status::Candidate,
-                            "reciprocal_tunnel_endpoints",
-                            [refs.as_slice(), remote_refs].concat(),
-                        ));
+        let mut by_remote = BTreeMap::<IpAddr, Vec<usize>>::new();
+        for (i, intent) in intents.iter().enumerate() {
+            by_remote.entry(intent.remote).or_default().push(i);
+        }
+        let mut choices = vec![BTreeSet::new(); intents.len()];
+        for (i, a) in intents.iter().enumerate() {
+            let x = self.port(a.key);
+            for local in a.locals.keys() {
+                for &j in by_remote.get(local).into_iter().flatten() {
+                    let b = &intents[j];
+                    let y = self.port(b.key);
+                    if a.key.0 != b.key.0
+                        && a.remote != *local
+                        && b.locals.contains_key(&a.remote)
+                        && tunnel_protocol(x) == tunnel_protocol(y)
+                        && property(x, "tunnel_key") == property(y, "tunnel_key")
+                        && (tunnel_protocol(x) != "gre"
+                            || property(x, "ipsec").is_some() == property(y, "ipsec").is_some())
+                    {
+                        choices[i].insert(j);
                     }
-                    continue;
                 }
             }
-            for (a, refs) in entries {
-                let vrf = property(self.port(*a), "tunnel_vrf").unwrap_or("");
-                output.push(self.tunnel_reference(*a, vrf, to, refs.clone(), opposite.is_some()));
+        }
+        for (i, a) in intents.iter().enumerate() {
+            let supports = |&j: &usize| {
+                let b = &intents[j];
+                observed_transport.contains(&ordered(a.source, b.source))
+                    && a.locals[&b.remote].is_empty()
+                    && b.locals[&a.remote].is_empty()
+                    && self.port(a.source).addresses.iter().any(|address| {
+                        IpNet::new(address.ip, address.prefix_len)
+                            .is_ok_and(|net| net.contains(&a.remote))
+                    })
+                    && self.port(b.source).addresses.iter().any(|address| {
+                        IpNet::new(address.ip, address.prefix_len)
+                            .is_ok_and(|net| net.contains(&b.remote))
+                    })
+            };
+            if choices[i].iter().any(supports) {
+                choices[i].retain(supports);
+            }
+        }
+        let mut matched = BTreeSet::new();
+        let mut carriers = Pairs::new();
+        loop {
+            let eligible = |i: usize| {
+                let a = &intents[i];
+                choices[i]
+                    .iter()
+                    .copied()
+                    .filter(|&j| {
+                        let b = &intents[j];
+                        if matched.contains(&j) {
+                            return false;
+                        }
+                        let (outer_a, outer_b) =
+                            (tunnel(self.port(a.source)), tunnel(self.port(b.source)));
+                        (!outer_a && !outer_b)
+                            || (outer_a
+                                && outer_b
+                                && carriers.contains_key(&ordered(a.source, b.source)))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let mut round = Vec::new();
+            for i in (0..intents.len()).filter(|i| !matched.contains(i)) {
+                if let [j] = eligible(i).as_slice()
+                    && i < *j
+                    && eligible(*j) == [i]
+                {
+                    round.push((i, *j));
+                }
+            }
+            if round.is_empty() {
+                break;
+            }
+            for (i, j) in round {
+                let (a, b) = (&intents[i], &intents[j]);
+                let carrier = carriers.get(&ordered(a.source, b.source));
+                let (a_alias, b_alias) = (&a.locals[&b.remote], &b.locals[&a.remote]);
+                let refs = a
+                    .refs
+                    .iter()
+                    .chain(&b.refs)
+                    .chain(a_alias)
+                    .chain(b_alias)
+                    .chain(carrier.into_iter().flatten())
+                    .cloned()
+                    .collect::<Vec<_>>();
+                let mut link = edge(
+                    RelationshipKind::Tunnel,
+                    endpoint(a.key),
+                    endpoint(b.key),
+                    Status::Candidate,
+                    "reciprocal_tunnel_endpoints",
+                    refs.clone(),
+                );
+                link.attributes
+                    .insert("protocol".into(), tunnel_protocol(self.port(a.key)).into());
+                if carrier.is_some() {
+                    link.attributes.insert("transport".into(), "nested".into());
+                }
+                if !(a_alias.is_empty() && b_alias.is_empty()) {
+                    link.attributes
+                        .insert("nat".into(), "configured_static_alias".into());
+                }
+                output.push(link);
+                carriers.insert(ordered(a.key, b.key), refs);
+                matched.extend([i, j]);
+            }
+        }
+        for (i, intent) in intents
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !matched.contains(i))
+        {
+            let vrf = property(self.port(intent.key), "tunnel_vrf").unwrap_or("");
+            output.push(self.tunnel_reference(
+                intent.key,
+                vrf,
+                intent.remote,
+                intent.refs.clone(),
+                !choices[i].is_empty(),
+            ));
+        }
+        self.multipoint_tunnels(output);
+    }
+
+    fn tunnel_sources(&self, key: Key<'a>, ipv4: bool) -> BTreeMap<(Key<'a>, IpAddr), &'a Address> {
+        let interface = self.port(key);
+        let vrf = property(interface, "tunnel_vrf").unwrap_or("");
+        let source = property(interface, "tunnel_source");
+        let source_address = source.and_then(|value| value.parse::<IpAddr>().ok());
+        let source_port = source.map(interface_key);
+        let mut result = BTreeMap::new();
+        for (name, port) in &self.devices[key.0].interfaces {
+            let candidate = Key(key.0, name);
+            if candidate == key
+                || port.vrf != vrf
+                || !self.enabled(candidate)
+                || (source_address.is_none()
+                    && source_port.as_deref() != Some(name)
+                    && !property(port, "parent").is_some_and(|name| {
+                        source_port.as_deref() == Some(interface_key(name).as_str())
+                    }))
+            {
+                continue;
+            }
+            for address in &port.addresses {
+                let ip = address.ip;
+                if ip.is_ipv4() == ipv4
+                    && usable(ip)
+                    && source_address.is_none_or(|explicit| explicit == ip)
+                {
+                    result.insert((candidate, ip), address);
+                }
+            }
+        }
+        result
+    }
+
+    fn multipoint_tunnels(&self, output: &mut Vec<Relationship>) {
+        let mut endpoints = BTreeMap::<(IpAddr, IpAddr), Vec<(Key<'_>, Key<'_>, &Address)>>::new();
+        let mut spokes = Vec::new();
+        for (id, device) in self.devices {
+            for (name, port) in &device.interfaces {
+                let key = Key(id, name);
+                if !self.enabled(key) || property(port, "tunnel_mode") != Some("gre multipoint") {
+                    continue;
+                }
+                let local = self.tunnel_sources(key, true);
+                let Some((&(underlay_port, underlay_ip), &address)) =
+                    local.first_key_value().filter(|_| local.len() == 1)
+                else {
+                    continue;
+                };
+                for overlay in port
+                    .addresses
+                    .iter()
+                    .filter(|address| address.ip.is_ipv4() && usable(address.ip))
+                {
+                    endpoints
+                        .entry((overlay.ip, underlay_ip))
+                        .or_default()
+                        .push((key, underlay_port, address));
+                }
+                spokes.push((key, underlay_port, address));
+            }
+        }
+        for (spoke, spoke_source, spoke_address) in spokes {
+            let port = self.port(spoke);
+            for (name, nhs) in &port.attributes {
+                let Some(overlay) = name.strip_prefix("nhrp_nhs:") else {
+                    continue;
+                };
+                let Some(mapping) = port.attributes.get(&format!("nhrp_map:{overlay}")) else {
+                    continue;
+                };
+                let (Ok(overlay), Ok(underlay)) =
+                    (overlay.parse::<IpAddr>(), mapping.value.parse::<IpAddr>())
+                else {
+                    continue;
+                };
+                let Some([(hub, hub_source, hub_address)]) =
+                    endpoints.get(&(overlay, underlay)).map(Vec::as_slice)
+                else {
+                    continue;
+                };
+                let remote = self.port(*hub);
+                if spoke.0 == hub.0
+                    || property(port, "tunnel_key") != property(remote, "tunnel_key")
+                    || property(port, "ipsec").is_some() != property(remote, "ipsec").is_some()
+                {
+                    continue;
+                }
+                let refs = [port, remote]
+                    .into_iter()
+                    .flat_map(|port| {
+                        ["tunnel_mode", "tunnel_source", "tunnel_key"]
+                            .into_iter()
+                            .filter_map(|field| port.attributes.get(field))
+                    })
+                    .map(|fact| fact.reference.clone())
+                    .chain([
+                        nhs.reference.clone(),
+                        mapping.reference.clone(),
+                        spoke_address.reference.clone(),
+                        hub_address.reference.clone(),
+                    ]);
+                let mut relationship = edge(
+                    RelationshipKind::Tunnel,
+                    endpoint(spoke),
+                    endpoint(*hub),
+                    Status::Configured,
+                    "configured_nhrp_hub_mapping",
+                    refs,
+                );
+                relationship
+                    .attributes
+                    .insert("protocol".into(), "gre".into());
+                relationship.attributes.insert(
+                    "spoke".into(),
+                    serde_json::to_string(&endpoint(spoke)).expect("serializable endpoint"),
+                );
+                output.push(relationship);
+                for (end, transport, address) in [
+                    (spoke, spoke_source, spoke_address),
+                    (*hub, *hub_source, *hub_address),
+                ] {
+                    output.push(directed(
+                        RelationshipKind::TunnelSource,
+                        endpoint(end),
+                        endpoint(transport),
+                        Status::Configured,
+                        "resolved_local_source",
+                        [address.reference.clone()],
+                    ));
+                }
             }
         }
     }
@@ -888,6 +1245,7 @@ impl<'a> Rules<'a> {
     }
 
     pub(crate) fn services(&self, output: &mut Vec<Relationship>) {
+        self.vxlan(output);
         for (id, device) in self.devices {
             for fact in &device.route_targets {
                 let vrf = Endpoint::RoutingInstance {
@@ -917,6 +1275,89 @@ impl<'a> Rules<'a> {
                         [fact.reference.clone()],
                     ));
                 }
+            }
+        }
+    }
+
+    fn vxlan(&self, output: &mut Vec<Relationship>) {
+        let mut vteps = BTreeMap::<(&str, IpAddr), Vec<Key<'_>>>::new();
+        for (id, device) in self.devices {
+            for (name, attachment) in &device.interfaces {
+                let (Some(vni), Some(source)) = (
+                    property(attachment, "vxlan_vni"),
+                    property(attachment, "vxlan_source"),
+                ) else {
+                    continue;
+                };
+                let Some((source_name, transport)) =
+                    device.interfaces.get_key_value(&interface_key(source))
+                else {
+                    continue;
+                };
+                let key = Key(id, name);
+                if !self.enabled(key) || !self.enabled(Key(id, source_name)) {
+                    continue;
+                }
+                let candidates: BTreeSet<_> = transport
+                    .addresses
+                    .iter()
+                    .map(|address| address.ip)
+                    .filter(|ip| usable(*ip))
+                    .collect();
+                if candidates.len() == 1 {
+                    vteps
+                        .entry((vni, candidates.into_iter().next().unwrap()))
+                        .or_default()
+                        .push(key);
+                }
+            }
+        }
+        for (&(vni, address), local) in &vteps {
+            let [a] = local.as_slice() else {
+                continue;
+            };
+            let local = self.port(*a);
+            for peer in local
+                .attributes
+                .iter()
+                .filter(|(key, _)| key.starts_with("vxlan_peer:"))
+                .map(|(_, fact)| fact)
+            {
+                let Ok(peer_ip) = peer.value.parse::<IpAddr>() else {
+                    continue;
+                };
+                let Some([b]) = vteps.get(&(vni, peer_ip)).map(Vec::as_slice) else {
+                    continue;
+                };
+                if a >= b || a.0 == b.0 {
+                    continue;
+                }
+                let remote = self.port(*b);
+                let Some((_, reverse)) = remote.attributes.iter().find(|(key, fact)| {
+                    key.starts_with("vxlan_peer:")
+                        && fact.value.parse::<IpAddr>().ok() == Some(address)
+                }) else {
+                    continue;
+                };
+                let refs = [local, remote]
+                    .into_iter()
+                    .flat_map(|port| {
+                        ["vxlan_vni", "vxlan_source"]
+                            .into_iter()
+                            .filter_map(|name| port.attributes.get(name))
+                    })
+                    .map(|fact| fact.reference.clone())
+                    .chain([peer.reference.clone(), reverse.reference.clone()]);
+                let mut link = edge(
+                    RelationshipKind::L2AccessContinuity,
+                    endpoint(*a),
+                    endpoint(*b),
+                    Status::Candidate,
+                    "reciprocal_static_vxlan_membership",
+                    refs,
+                );
+                link.attributes.insert("vni".into(), vni.into());
+                output.push(link);
             }
         }
     }

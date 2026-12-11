@@ -17,6 +17,8 @@ enum Token {
     Open,
     #[token("}")]
     Close,
+    #[regex(r"/\*([^*]|\*+[^*/])*\*+/")]
+    Comment,
     #[regex(r"[\[\]]", logos::skip)]
     #[regex(r"[;\n]")]
     Separator,
@@ -36,15 +38,17 @@ pub(super) fn detect(text: &str) -> bool {
     false
 }
 
-fn commands(
-    source: &Source,
-    mut consume: impl FnMut(&[&str], usize),
+pub(super) fn commands<'a>(
+    source: &'a Source,
+    line_terminated: bool,
+    mut consume: impl FnMut(&[&'a str], usize),
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     let mut lexer = Token::lexer(&source.text);
     let mut stack: Vec<usize> = Vec::new();
     let mut path: Vec<&str> = Vec::new();
     let mut line = 1;
+    let mut first_line = 1;
     let mut flat = false;
     let mut invalid = false;
     let mut pending = 0;
@@ -52,6 +56,9 @@ fn commands(
         match token {
             Ok(Token::Word | Token::Quoted) => {
                 let word = lexer.slice();
+                if path.len() == pending {
+                    first_line = line;
+                }
                 if path.is_empty() && word == "/configure" {
                     flat = true;
                     path.push("configure");
@@ -70,25 +77,31 @@ fn commands(
             }
             Ok(Token::Close) if !stack.is_empty() => {
                 if !invalid && path.len() > pending {
-                    consume(&path, line);
+                    consume(&path, first_line);
                 }
                 pending = stack.pop().unwrap();
                 path.truncate(pending);
                 invalid = false;
             }
             Ok(Token::Separator) => {
-                if !invalid && path.len() > pending {
-                    consume(&path, line);
+                let newline = lexer.slice() == "\n";
+                if line_terminated || !newline || flat {
+                    if !invalid && path.len() > pending {
+                        consume(&path, first_line);
+                    }
+                    path.truncate(pending);
+                    flat = false;
+                    invalid = false;
                 }
-                path.truncate(pending);
-                flat = false;
-                invalid = false;
-                line += usize::from(lexer.slice() == "\n");
+                line += usize::from(newline);
+            }
+            Ok(Token::Comment) => {
+                line += lexer.slice().bytes().filter(|byte| *byte == b'\n').count()
             }
             _ => {
                 diagnostics.push(Diagnostic::new(
-                    "malformed_sros_command",
-                    "Unexpected SR OS configuration token or structural delimiter.",
+                    "malformed_brace_command",
+                    "Unexpected configuration token or structural delimiter.",
                     vec![source.at(line)],
                 ));
                 invalid = true;
@@ -96,12 +109,12 @@ fn commands(
         }
     }
     if !invalid && flat && path.len() > pending {
-        consume(&path, line);
+        consume(&path, first_line);
     }
     if !stack.is_empty() {
         diagnostics.push(Diagnostic::new(
-            "truncated_sros_config",
-            "One or more SR OS configuration blocks were left open.",
+            "truncated_brace_config",
+            "One or more configuration blocks were left open.",
             vec![source.at(line)],
         ));
     }
@@ -186,6 +199,7 @@ pub(super) fn parse(source: &Source) -> (Option<Device>, Vec<Diagnostic>) {
     let mut syntax = Vec::new();
     commands(
         source,
+        true,
         |path, line| {
             let reference = source.at(line);
             let (vrf, tail) = match path {

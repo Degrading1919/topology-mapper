@@ -28,9 +28,9 @@ assert_eq!(snapshot.schema_version, 1);
 | `SourceRef` and `Diagnostic` | Source ID plus a configuration line or JSON Pointer, or a source-level reference. Diagnostics pair a code and detail with evidence. |
 | `Snapshot` | Owned serializable inventory, sorted relationships and diagnostics. Schema version 1 is the first Rust interchange contract. |
 
-`Observed` identifies an imported physical claim. `Configured` identifies a local declaration or dependency. `Inferred` combines supplied physical evidence with configuration. `Candidate` reflects compatible configuration with unknown operational state. `Ambiguous` and `Unresolved` preserve non-unique or insufficient evidence. Config-only reconstruction never emits physical links. Shared prefixes are scoped by site, exact VRF name, and encapsulation. Interface descriptions play no role in inference.
+`Observed` identifies an imported physical claim. `Configured` identifies a local declaration or dependency. `Inferred` combines supplied physical evidence with configuration. `Candidate` reflects compatible configuration with unknown operational state. `Ambiguous` and `Unresolved` preserve non-unique or insufficient evidence. Config-only reconstruction never emits physical links. Prefix comparisons use routing and encapsulation context. LAN attachments carry a device-and-interface-scoped segment ID, and equal prefixes across gateways do not imply LAN continuity. Interface descriptions play no role in inference.
 
-The library covers subsets of IOS-style CLI, Junos display-set, and Nokia SR OS MD-CLI snapshot configuration. It models selected numbered BGP, OSPFv2, VRF and VPRN, IPv4 LDP interface intent, VLAN access, route targets, and reciprocal or nested tunnels. Hierarchical Junos, SR OS classic CLI, tagged trunk continuity, and other Python prototype features remain gaps. NAT coverage is currently limited to selected local role facts. The engine does not provide a forwarding or reachability proof.
+The library covers subsets of IOS-style CLI, Junos display-set and hierarchical configuration, and Nokia SR OS MD-CLI snapshots. It models selected numbered BGP, OSPFv2, VRF and VPRN, IPv4 LDP interface intent, VLAN access, route targets, and reciprocal or nested tunnels. WAN analysis adds selected IKE and IPsec policy facts, configured NHRP hub mappings, static IPv4 source NAT, and reciprocal static VXLAN bindings. [WAN analysis and validation](wan-analysis.md) specifies coverage and the distinction between configuration, modeled transport, and observed reachability.
 
 Parallel BGP peers now prefer compatible address ownership on a shared connected prefix. A uniquely reciprocal, on-link peer pair can support a routed candidate across different local VRF or site names when each local context has one endpoint. In the absence of that evidence, site and VRF boundaries still scope prefix inference. OSPFv2 unnumbered candidates require a supplied wire and compatible explicit point-to-point configuration.
 
@@ -45,10 +45,11 @@ The schema version, existing Rust enum variants, public types, and callback sequ
 | `batfish_layer1(&source)` | Found physical observations with JSON Pointers, or a decoding/shape error. |
 | `openconfig_lldp(&source, local_device)` | Named-port observations from an offline OpenConfig LLDP state export. Records without a remote system name and an interface-name port ID are skipped. |
 | `components(snapshot, kind, statuses)` | Sorted connected endpoint groups using petgraph. Directed links count as weak connections. |
+| `analyze_wan(&snapshot)` | Versioned LAN partition, tunnel assessments, static NAT statements, and candidate L2 extensions. The original Snapshot schema and callbacks remain available. |
 
 `SourceParsed { completed, total }` is emitted once per unique source ID in sorted order, including rejected IDs. `InventoryReady { devices }` follows parsing. `Complete { relationships, diagnostics }` precedes the return of the final snapshot. The current API has no incremental mutations or cancellation.
 
-The diagnostic CLI accepts `topology-mapper <CONFIG-FILE-OR-DIRECTORY> [--batfish-layer1 FILE] [-o FILE]`. It reads UTF-8 configurations and outputs JSON to stdout or a new file. Exit code 0 indicates a completed snapshot, including snapshots with diagnostics. Exit code 2 indicates an argument, file, or evidence decoding error. The frontend does not need to run the executable.
+The diagnostic CLI accepts `topology-mapper <CONFIG-FILE-OR-DIRECTORY> [--batfish-layer1 FILE] [--wan-analysis] [-o FILE]`. It reads UTF-8 configurations and outputs JSON to stdout or a new file. The optional WAN flag selects the analysis report. Exit code 0 indicates a completed snapshot, including snapshots with diagnostics. Exit code 2 indicates an argument, file, or evidence decoding error. The frontend does not need to run the executable.
 
 ## Offline build contract
 

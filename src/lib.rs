@@ -4,12 +4,14 @@ mod lldp;
 mod model;
 mod parser;
 mod rules;
+mod wan;
 
 pub use lldp::openconfig_lldp;
 pub use model::*;
 pub use parser::BuiltinAdapters;
 use petgraph::{algo::kosaraju_scc, graph::UnGraph};
 use std::collections::BTreeMap;
+pub use wan::*;
 
 pub fn reconstruct(sources: &[Source], observations: &[Observation]) -> Snapshot {
     reconstruct_with(sources, observations, &BuiltinAdapters, |_| {})
@@ -55,7 +57,7 @@ pub fn reconstruct_with(
     let wires = rules.physical(observations, &mut relationships, &mut diagnostics);
     let peers = rules.bgp(&mut relationships);
     rules.connected(&wires, &peers, &mut relationships, &mut diagnostics);
-    rules.tunnels(&mut relationships);
+    rules.tunnels(&mut relationships, &mut diagnostics);
     rules.services(&mut relationships);
     relationships.sort();
     relationships.dedup();
