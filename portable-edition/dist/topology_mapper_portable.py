@@ -1379,6 +1379,7 @@ class Reconstruction:
 """Conservative WAN relationships for the portable evidence graph."""
 
 from collections import defaultdict
+from dataclasses import replace
 from ipaddress import ip_address, ip_interface
 
 
@@ -1546,8 +1547,14 @@ class PortableReconstruction(Reconstruction):
                                 actual_inter_lan_reachability="unknown")
         for a, b, prefix, fa, fb, physical_refs, protocol_refs in self.overlay_adjacencies:
             if paired.get(a) == b:
-                super()._adjacency(a, b, prefix, fa, fb, physical_refs,
-                                   (*protocol_refs, *candidates[a][-1], *candidates[b][-1]))
+                index = len(self.graph.edges)
+                super()._adjacency(a, b, prefix, fa, fb, physical_refs, protocol_refs)
+                edge = self.graph.edges[index]
+                refs = tuple(sorted(set((*edge.refs, *candidates[a][-1], *candidates[b][-1])),
+                                    key=ref_key))
+                self.graph.edges[index] = replace(edge, status="candidate",
+                                                  rule="reciprocal-tunnel-and-connected-prefix",
+                                                  refs=refs)
         for a in sorted(pending, key=lambda e: (e.device, e.port)):
             _, _, local, remote, _, _, refs = candidates[a]
             self._reference("tunnel-destination-reference", a.device,

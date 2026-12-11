@@ -23,7 +23,7 @@ Baseline commit: db04f7e907d167b6ce06d461893bc8365adf61ae. The original Python s
 | Enterprise routed, tunnel, MPLS, VLAN-trunk predictions | 72/72, 48/48, 24/24, 24/24 | 72/72, 48/48, 24/24, 24/24 |
 | 1,000-device routed topology | 1,498/1,498 in 0.42 s | 1,498/1,498 in 0.56 s |
 
-There were zero unmatched extra predictions in these runs. Timings cover engine reconstruction only. The Rust-derived four-site overlapping-LAN scenario produced 18 of 18 nested tunnel pairs, and a three-site subset produced 9 of 9. LAN attachments remained distinct. A mixed IOS/Junos bound VPN without NAT also passed. Candidate relationships preserve source references and never assert operational reachability.
+There were zero unmatched extra predictions in these runs. Timings cover engine reconstruction only. A Linux Tk smoke test opened the window, placed two devices, connected them, dragged and undid a move, and ran the grid layout. The Rust-derived four-site overlapping-LAN scenario produced 18 of 18 nested tunnel pairs, and a three-site subset produced 9 of 9. LAN attachments remained distinct. A mixed IOS/Junos bound VPN without NAT also passed. Candidate relationships preserve source references and never assert operational reachability.
 
 ## Known gaps
 
