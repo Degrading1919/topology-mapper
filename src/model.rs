@@ -255,3 +255,21 @@ pub fn interface_key(input: &str) -> String {
     };
     format!("{expanded}{suffix}")
 }
+
+/// Normalize the spelling of an externally identified physical port. Keep
+/// inventory IDs intact. In particular, E1 is a common observed Ethernet
+/// abbreviation, but a configured literal E1 is still a valid inventory ID.
+pub fn physical_port_key(name: &str) -> String {
+    let name = interface_key(name);
+    match name.strip_prefix('e') {
+        Some(rest)
+            if !rest.is_empty()
+                && rest
+                    .split('/')
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())) =>
+        {
+            format!("ethernet{rest}")
+        }
+        _ => name,
+    }
+}

@@ -2,6 +2,8 @@
 
 The [Rust integration contract](rust-integration.md) is authoritative for new development. The original Python engine remains a behavioral reference. Build and runtime dependencies must be vendored and usable on a clean x64 Windows system without network connectivity, elevation, or server infrastructure. The future native frontend invokes the engine by direct Rust calls. Reuse projects such as Batfish through suitable embedded components or local interchange artifacts.
 
+The SR OS adapter reuses [Logos](https://github.com/maciejhirsz/logos) for tokenization and [ipnet](https://github.com/krisprice/ipnet) for prefix validation. The [hier-config Rust preprocessor](https://github.com/netdevops/hier_config/blob/56dd2ef08980d595d8bce0894e939f222d41cff9/crates/hier_config_core/src/parser.rs) was evaluated as a possible replacement for hierarchical parsing. Its current flattening uses four-space indentation and returns command text without original source locations. The engine therefore keeps brace and path handling in the adapter so that mixed MD-CLI exports, quoting, and source references survive normalization. Nokia's documented interface-to-port bindings and OpenConfig's port-ID type definitions inform how evidence resolves. [Nokia IP router configuration](https://documentation.nokia.com/sr/24-7/7750-sr/books/router-configuration/ip-router-configuration.html) · [OpenConfig LLDP model](https://openconfig.net/projects/models/schemadocs/yangdoc/openconfig-lldp.html) · [RFC 2328](https://www.rfc-editor.org/rfc/rfc2328.html)
+
 ## Data flow and integration
 
 1. Import local snapshots as named text artifacts. The manifest records a SHA-256 digest of each decoded text. Files that fail decoding retain a digest of the input bytes and produce a diagnostic.

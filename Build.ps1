@@ -35,6 +35,15 @@ $settings = @{
 }
 $settings.PATH = (Join-Path $toolchain 'bin') + ';' + (Join-Path $env:WINDIR 'System32') + ';' + $env:WINDIR
 
+function Set-ProcessSetting($Name, $Value) {
+    $variable = "Env:\$Name"
+    if ($null -eq $Value) {
+        Remove-Item -LiteralPath $variable -ErrorAction SilentlyContinue
+    } else {
+        Set-Item -LiteralPath $variable -Value $Value
+    }
+}
+
 try {
     $stream = [IO.File]::Open($archive, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write)
     try {
@@ -59,13 +68,15 @@ try {
 
     foreach ($key in $settings.Keys) {
         $environment[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
-        [Environment]::SetEnvironmentVariable($key, $settings[$key], 'Process')
+        Set-ProcessSetting $key $settings[$key]
     }
     $cargo = Join-Path $toolchain 'bin\cargo.exe'
     Push-Location -LiteralPath $root
     try {
         if ($Test) {
-            & $cargo test --frozen --target $manifest.target
+            # Exercise the production profile and reuse its dependency build
+            # for the portable executable.
+            & $cargo test --frozen --release --target $manifest.target
             if ($LASTEXITCODE -ne 0) { throw "Engine tests failed: $LASTEXITCODE" }
         }
         & $cargo build --frozen --release --target $manifest.target
@@ -91,7 +102,7 @@ try {
     Write-Output "Portable build created at $output"
 } finally {
     foreach ($key in $environment.Keys) {
-        [Environment]::SetEnvironmentVariable($key, $environment[$key], 'Process')
+        Set-ProcessSetting $key $environment[$key]
     }
     if ([IO.Directory]::Exists($session)) { [IO.Directory]::Delete($session, $true) }
 }

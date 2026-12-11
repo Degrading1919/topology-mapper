@@ -4,10 +4,9 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
 };
-use topology_mapper_engine::{Source, batfish_layer1, reconstruct};
+use topology_mapper_engine::{Source, analyze_wan, batfish_layer1, reconstruct};
 
-const USAGE: &str =
-    "Usage: topology-mapper <CONFIG-FILE-OR-DIRECTORY> [--batfish-layer1 FILE] [-o FILE]";
+const USAGE: &str = "Usage: topology-mapper <CONFIG-FILE-OR-DIRECTORY> [--batfish-layer1 FILE] [--wan-analysis] [-o FILE]";
 
 fn collect(path: &Path, base: &Path, sources: &mut Vec<Source>) -> io::Result<()> {
     if path.is_dir() {
@@ -64,7 +63,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut output = None;
     let mut layer1 = None;
+    let mut wan = false;
     while let Some(flag) = args.next() {
+        if flag == "--wan-analysis" && !wan {
+            wan = true;
+            continue;
+        }
         let value = PathBuf::from(args.next().ok_or(USAGE)?);
         match flag.to_str() {
             Some("-o" | "--output") if output.is_none() => output = Some(value),
@@ -100,7 +104,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Box::new(io::stdout().lock())
     };
-    serde_json::to_writer_pretty(&mut writer, &snapshot)?;
+    if wan {
+        serde_json::to_writer_pretty(&mut writer, &analyze_wan(&snapshot))?;
+    } else {
+        serde_json::to_writer_pretty(&mut writer, &snapshot)?;
+    }
     writer.write_all(b"\n")?;
     Ok(())
 }

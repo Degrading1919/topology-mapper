@@ -1,13 +1,32 @@
 # Reconstruction validation
 
-## Rust reproduction
+## Rust WAN and provider validation
 
-The Rust engine independently ran the same 12 public labs listed in the prior holdout split using configuration files as the sole engine input. It matched 44 of 55 documented cables, with one unmatched prediction. This is 97.8% precision and 80.0% recall for the routed-candidate-to-wire projection used here. Because the split had been evaluated with Python, treat this Rust run as a migration cross-check rather than a new blind evaluation. The Rust generated ring tests separately check all 75 expected routed adjacencies across three mixed-vendor sizes.
+### Original 12-lab audit
+
+Using configuration as the sole input, the Rust cabling proxy improved from 44 matches and one unmatched prediction to **52 matches, zero unmatched predictions, and three missed links**. Precision was 100% and recall was 94.5% on this split. This is a regression audit of an inspected split.
+
+| Finding | Result |
+| --- | --- |
+| EOS iBGP local preference | An `E1` label and an `Ethernet1` interface described the same port. External port alias normalization fixed the evaluator's one apparent false positive and its corresponding miss. Configured interface IDs were preserved. |
+| EOS aggregate VRF | Both cable pairs used different local VRF names. Uniquely reciprocal, on-link BGP peer configuration now corroborates these cases without treating different VRF names as a prefix-only match. |
+| Junos BGP link-local lab | Three parallel IPv6 sessions had multiple AS-compatible source permutations. Ranking same-prefix pairs before off-link possibilities resolves those ties. The fourth link also needed cross-VRF corroboration. |
+| SR OS BGP policy | The parser previously lacked SR OS MD-CLI. Explicit logical-interface-to-port binding also lets the evaluator compare a routed endpoint with a cable. |
+| Cumulus FRR and the two OSPF stub labs | An unnumbered link lacks config-only endpoint identification. Two wider stub subnets have no reciprocal protocol evidence. The engine retains the shared-prefix semantics for those cases. |
+
+### Independent backbone and operational checks
+
+- Six SR OS P/PE configurations in Nokia's BSD-3-Clause services reference lab produced **8 of 8** backbone cable matches, with no unmatched predictions. The independent Containerlab manifest provides expected endpoint pairs. CE containers have no corresponding device configuration in this run and are outside this denominator. [Pinned Nokia SR OS services lab](https://github.com/nokia/sros-docs-lab/tree/bd0ef5b6ed3965fe239d6b9b253bdd43688a3062/service_config_qrg)
+- A separate six-lab expansion split covering IOS XR, NX-OS, and four SR OS routing scenarios matched **11 of 11** documented cables, with no unmatched predictions. IS-IS and static labels describe the lab scenarios. The score compares routed-adjacency candidates with cables and does not measure those protocols. [Pinned lab-validation corpus](https://github.com/batfish/lab-validation/tree/2c2f43024f643cf8ec4ffd661baf21c319272afd)
+- The Cumulus unnumbered OSPFv2 candidate matched the interfaces of both Full neighbors in saved FRRouting state. The supplied wire was engine input. The saved OSPF neighbor data was used only for scoring. SR OS VPNv4 BGP candidate endpoints matched the operational transport addresses in both Established captures, using only configurations as engine input. [Pinned lab-validation corpus](https://github.com/batfish/lab-validation/tree/2c2f43024f643cf8ec4ffd661baf21c319272afd)
+- A generated three-POP scenario checks six intended PE/CE handoffs with parallel IPv6 sessions, different site and VRF names, and reused customer space. Negative cases check ambiguous duplicate peer addresses and passive or uncorroborated OSPF. The earlier mixed-vendor ring tests still exercise 75 expected routed adjacencies.
 
 To reproduce the Rust bench using the local corpus below, run the ignored integration test from a Rust development shell. The normal portable build does not need the corpus or Git.
 
 ~~~powershell
 $env:TOPOLOGY_LAB_REPO = (Resolve-Path ../topology-mapper-lab-validation).Path
+git clone --no-checkout https://github.com/nokia/sros-docs-lab ../topology-mapper-nokia-docs
+$env:TOPOLOGY_NOKIA_REPO = (Resolve-Path ../topology-mapper-nokia-docs).Path
 cargo test --frozen --test public_corpus -- --ignored --nocapture
 ~~~
 
