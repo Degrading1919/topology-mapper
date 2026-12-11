@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [switch] $Test,
-    [string] $OutputDirectory = (Join-Path $PSScriptRoot 'dist\TopologyMapper')
+    [string] $OutputDirectory
 )
 
 Set-StrictMode -Version Latest
@@ -11,6 +11,7 @@ if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString
 }
 
 $root = $PSScriptRoot
+if (-not $OutputDirectory) { $OutputDirectory = Join-Path $root 'dist\TopologyMapper' }
 $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDirectory)
 $vendor = Join-Path $root 'vendor\toolchain'
 $manifest = Get-Content -LiteralPath (Join-Path $vendor 'manifest.json') -Raw | ConvertFrom-Json

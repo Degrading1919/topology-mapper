@@ -369,15 +369,13 @@ impl<'a> Rules<'a> {
                 }
                 if let Some(parent) =
                     property(port, "parent").or_else(|| name.rsplit_once('.').map(|p| p.0))
-                {
-                    if let Some((parent, _)) =
+                    && let Some((parent, _)) =
                         device.interfaces.get_key_value(&interface_key(parent))
-                    {
-                        children
-                            .entry(Key(device_id, parent))
-                            .or_default()
-                            .push(key);
-                    }
+                {
+                    children
+                        .entry(Key(device_id, parent))
+                        .or_default()
+                        .push(key);
                 }
                 for address in &port.addresses {
                     let Ok(net) = IpNet::new(address.ip, address.prefix_len) else {
@@ -389,14 +387,14 @@ impl<'a> Rules<'a> {
                     {
                         continue;
                     }
-                    if let Some(previous) = ports.entry(key).or_default().insert(net, address) {
-                        if previous.ip != address.ip {
-                            diagnostics.push(Diagnostic::new(
-                                "multiple_addresses_in_prefix",
-                                "An interface has multiple addresses in one prefix.",
-                                vec![previous.reference.clone(), address.reference.clone()],
-                            ));
-                        }
+                    if let Some(previous) = ports.entry(key).or_default().insert(net, address)
+                        && previous.ip != address.ip
+                    {
+                        diagnostics.push(Diagnostic::new(
+                            "multiple_addresses_in_prefix",
+                            "An interface has multiple addresses in one prefix.",
+                            vec![previous.reference.clone(), address.reference.clone()],
+                        ));
                     }
                     groups
                         .entry((&device.scope, &port.vrf, self.tag(key), net))
@@ -510,17 +508,17 @@ impl<'a> Rules<'a> {
                 }
                 let protocol = peers.get(&pair);
                 if two_point || protocol.is_some() {
-                    if let (Some(left), Some(_)) = (wire_peers.get(&a), wire_peers.get(&b)) {
-                        if !left.contains(&b) {
-                            diagnostics.push(Diagnostic::new(
-                                "prefix_may_be_indirect",
-                                format!(
-                                    "Supplied wires do not directly connect endpoints for {prefix}."
-                                ),
-                                vec![x.reference.clone(), y.reference.clone()],
-                            ));
-                            continue;
-                        }
+                    if let (Some(left), Some(_)) = (wire_peers.get(&a), wire_peers.get(&b))
+                        && !left.contains(&b)
+                    {
+                        diagnostics.push(Diagnostic::new(
+                            "prefix_may_be_indirect",
+                            format!(
+                                "Supplied wires do not directly connect endpoints for {prefix}."
+                            ),
+                            vec![x.reference.clone(), y.reference.clone()],
+                        ));
+                        continue;
                     }
                     let (refs, rule) = match (two_point, protocol) {
                         (false, Some(refs)) => {

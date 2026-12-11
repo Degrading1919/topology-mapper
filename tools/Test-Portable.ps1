@@ -31,7 +31,12 @@ try {
         }
         Write-Output 'Outbound network blocked for compilation, tests, and launch.'
     }
-    & (Join-Path $root 'Build.ps1') -Test -OutputDirectory $portable
+    if ($BlockNetwork) {
+        & (Join-Path $root 'Build.ps1') -Test
+        $portable = Join-Path $root 'dist\TopologyMapper'
+    } else {
+        & (Join-Path $root 'Build.ps1') -Test -OutputDirectory $portable
+    }
     [IO.Directory]::Move($portable, $relocated)
     $powershell = Join-Path $env:WINDIR 'System32\WindowsPowerShell\v1.0\powershell.exe'
     & $powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $relocated 'Launch.ps1') $configs -o $result
