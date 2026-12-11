@@ -19,6 +19,14 @@ const CASES: &[&str] = &[
     "nxos_ospf_max_metric_router_lsa",
     "sros_bgp_policy",
 ];
+const EXPANSION: &[&str] = &[
+    "iosxr_bgp_med_empty_as_path",
+    "nxos_n9kv_ebgp",
+    "sros_ibgp",
+    "sros_isis",
+    "sros_ospf_multiarea",
+    "sros_static",
+];
 
 fn git(repo: &Path, arguments: &[&str]) -> String {
     let output = Command::new("git")
@@ -135,10 +143,20 @@ fn report(
 #[test]
 #[ignore = "requires an offline local Git object store named by TOPOLOGY_LAB_REPO"]
 fn public_cabling_proxy() {
+    score_labs(CASES);
+}
+
+#[test]
+#[ignore = "requires an offline local Git object store named by TOPOLOGY_LAB_REPO"]
+fn public_expansion_split() {
+    score_labs(EXPANSION);
+}
+
+fn score_labs(cases: &[&str]) {
     let root = env::var_os("TOPOLOGY_LAB_REPO").expect("set TOPOLOGY_LAB_REPO");
     let repo = Path::new(&root);
     let (mut tp, mut fp, mut missed) = (0, 0, 0);
-    for name in CASES {
+    for name in cases {
         let path = format!("snapshots/{name}");
         let names = git(
             repo,

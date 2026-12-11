@@ -233,3 +233,46 @@ configure {
     assert!(tenants.iter().all(|port| port.addresses.len() == 1));
     assert_ne!(tenants[0].vrf, tenants[1].vrf);
 }
+
+#[test]
+fn sros_disabled_protocols_and_incomplete_prefixes_do_not_create_service_edges() {
+    let formats = [(0, "a"), (1, "b")];
+    let sources = formats.map(|(host, name)| {
+        let ospf = if host == 0 { "enable" } else { "disable" };
+        Source::new(
+            name,
+            format!(
+                r#"/configure system name "{name}"
+/configure router "Base" interface "core" ipv4 primary address 192.0.2.{host}
+/configure router "Base" interface "core" ipv4 primary prefix-length 31
+/configure router "Base" interface "partial" ipv4 primary address 198.51.100.1
+/configure router "Base" ospf 0 area 0.0.0.0 interface "core" interface-type point-to-point
+/configure router "Base" ospf 0 admin-state {ospf}
+/configure router "Base" ldp interface-parameters interface "core" ipv4 admin-state enable
+/configure router "Base" ldp admin-state {ospf}
+"#
+            ),
+        )
+    });
+    let result = reconstruct(&sources, &[]);
+    assert_eq!(
+        matching(&result, RelationshipKind::RoutedAdjacency).count(),
+        1
+    );
+    assert_eq!(
+        matching(&result, RelationshipKind::OspfAdjacency).count(),
+        0
+    );
+    assert_eq!(
+        matching(&result, RelationshipKind::MplsCapableLink).count(),
+        0
+    );
+    assert_eq!(
+        result
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic.code == "incomplete_sros_prefix")
+            .count(),
+        2
+    );
+}

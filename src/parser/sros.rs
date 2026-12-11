@@ -138,14 +138,21 @@ struct Instance {
     bgp: PeerSettings,
     groups: BTreeMap<String, PeerSettings>,
     peers: BTreeMap<IpAddr, PeerSettings>,
+    ospf: BTreeMap<String, OspfProcess>,
+    ldp_off: Option<SourceRef>,
+}
+
+#[derive(Default)]
+struct OspfProcess {
+    disabled: bool,
+    ports: BTreeMap<String, BTreeMap<String, Fact>>,
 }
 
 #[derive(Default)]
 struct Primary {
-    ip: Option<(IpAddr, SourceRef)>,
-    length: Option<(u8, SourceRef)>,
+    ip: Option<(String, SourceRef)>,
+    length: Option<(String, SourceRef)>,
 }
-
 fn port_key(vrf: &str, name: &str) -> String {
     if vrf.is_empty() {
         return interface_key(name);
@@ -237,13 +244,9 @@ pub(super) fn parse(source: &Source) -> (Option<Device>, Vec<Diagnostic>) {
                                 .entry((port_key(vrf, name), *family == "ipv6"))
                                 .or_default();
                             if setting[2] == "address" {
-                                entry.ip = value
-                                    .parse::<IpAddr>()
-                                    .ok()
-                                    .filter(|ip| ip.is_ipv6() == (*family == "ipv6"))
-                                    .map(|ip| (ip, reference));
+                                entry.ip = Some(((*value).into(), reference));
                             } else {
-                                entry.length = value.parse().ok().map(|size| (size, reference));
+                                entry.length = Some(((*value).into(), reference));
                             }
                         }
                         ["ipv6", "address", ip, "prefix-length", size] => {
@@ -268,17 +271,38 @@ pub(super) fn parse(source: &Source) -> (Option<Device>, Vec<Diagnostic>) {
                     }
                 }
                 ["bgp", settings @ ..] => instance.bgp.ingest(settings, &reference),
-                ["ospf", _, "area", area, "interface", name, rest @ ..] => {
-                    let port = logical_port(&mut device, vrf, name, &reference);
-                    attribute(port, "ospf_area", area, &reference);
-                    if let ["interface-type" | "passive", state] = rest {
-                        let attr = if rest[0] == "passive" {
-                            "ospf_passive"
-                        } else {
-                            "ospf_network"
-                        };
-                        attribute(port, attr, state, &reference);
+                ["ospf", process, "admin-state", state] => {
+                    instance.ospf.entry((*process).into()).or_default().disabled =
+                        *state == "disable";
+                }
+                ["ospf", process, "area", area, "interface", name, rest @ ..] => {
+                    logical_port(&mut device, vrf, name, &reference);
+                    let facts = instance
+                        .ospf
+                        .entry((*process).into())
+                        .or_default()
+                        .ports
+                        .entry(port_key(vrf, name))
+                        .or_default();
+                    let record = |value: &str| Fact {
+                        value: value.into(),
+                        reference: reference.clone(),
+                    };
+                    facts
+                        .entry("ospf_area".into())
+                        .or_insert_with(|| record(area));
+                    let property = match rest {
+                        ["interface-type", value] => Some(("ospf_network", *value)),
+                        ["passive", value] => Some(("ospf_passive", *value)),
+                        ["admin-state", value] => Some(("ospf_interface_admin_state", *value)),
+                        _ => None,
+                    };
+                    if let Some((name, value)) = property {
+                        facts.insert(name.into(), record(value));
                     }
+                }
+                ["ldp", "admin-state", state] => {
+                    instance.ldp_off = (*state == "disable").then_some(reference);
                 }
                 [
                     "ldp",
@@ -327,23 +351,38 @@ pub(super) fn parse(source: &Source) -> (Option<Device>, Vec<Diagnostic>) {
         &mut diagnostics,
     );
     diagnostics.extend(syntax);
-    for ((key, _), fields) in primary {
-        if let (Some((ip, ip_ref)), Some((length, length_ref))) = (fields.ip, fields.length)
-            && let Some(port) = device.interfaces.get_mut(&key)
-        {
-            address(
-                port,
-                &format!("{ip}/{length}"),
-                None,
-                &ip_ref,
-                &mut diagnostics,
-            );
-            attribute(
-                port,
-                &format!("prefix_length:{ip}"),
-                &length.to_string(),
-                &length_ref,
-            );
+    for ((key, ipv6), fields) in primary {
+        let port = device
+            .interfaces
+            .get_mut(&key)
+            .expect("primary facts require an interface");
+        match (fields.ip, fields.length) {
+            (Some((ip, ip_ref)), Some((length, length_ref))) => {
+                if ip.parse::<IpAddr>().is_ok_and(|ip| ip.is_ipv6() == ipv6) {
+                    address(
+                        port,
+                        &format!("{ip}/{length}"),
+                        None,
+                        &ip_ref,
+                        &mut diagnostics,
+                    );
+                    attribute(port, &format!("prefix_length:{ip}"), &length, &length_ref);
+                } else {
+                    diagnostics.push(Diagnostic::new(
+                        "invalid_address",
+                        "SR OS IP address is invalid or does not match its address family.",
+                        vec![ip_ref, length_ref],
+                    ));
+                }
+            }
+            (Some((_, reference)), None) | (None, Some((_, reference))) => {
+                diagnostics.push(Diagnostic::new(
+                    "incomplete_sros_prefix",
+                    "SR OS primary address requires both address and prefix length.",
+                    vec![reference],
+                ));
+            }
+            (None, None) => {}
         }
     }
     for (vrf, instance) in instances {
@@ -354,6 +393,49 @@ pub(super) fn parse(source: &Source) -> (Option<Device>, Vec<Diagnostic>) {
                 .filter(|port| port.vrf == vrf)
             {
                 port.disabled = true;
+            }
+        }
+        if let Some(reference) = &instance.ldp_off {
+            for port in device
+                .interfaces
+                .values_mut()
+                .filter(|port| port.vrf == vrf && port.attributes.contains_key("ldp_ipv4"))
+            {
+                attribute(port, "ldp_ipv4", "disable", reference);
+            }
+        }
+        let mut ospf_ports = BTreeMap::<String, Vec<BTreeMap<String, Fact>>>::new();
+        for process in instance
+            .ospf
+            .into_values()
+            .filter(|process| !process.disabled)
+        {
+            for (key, facts) in process.ports {
+                if !facts
+                    .get("ospf_interface_admin_state")
+                    .is_some_and(|fact| fact.value == "disable")
+                {
+                    ospf_ports.entry(key).or_default().push(facts);
+                }
+            }
+        }
+        for (key, mut facts) in ospf_ports {
+            if facts.len() == 1 {
+                let port = device
+                    .interfaces
+                    .get_mut(&key)
+                    .expect("OSPF facts require an interface");
+                port.attributes.extend(facts.pop().unwrap());
+            } else {
+                diagnostics.push(Diagnostic::new(
+                    "ambiguous_ospf_process",
+                    "Multiple enabled SR OS OSPF processes reference this interface.",
+                    facts
+                        .iter()
+                        .filter_map(|process| process.get("ospf_area"))
+                        .map(|area| area.reference.clone())
+                        .collect(),
+                ));
             }
         }
         for (neighbor, settings) in instance.peers {
