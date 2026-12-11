@@ -1,0 +1,27 @@
+{
+  "parts": [
+    {
+      "sha256": "4f3d7c56ce376f7714973d6a5b1fa3330a84060dbe91d09d47fa9c97d7ffcdfd",
+      "name": "rust-1.92.0-x64-gnu.tar.gz.part01"
+    },
+    {
+      "sha256": "9c821dad0b5dd3b4539eae98975f1ecdb0467c939630b557fad5dc2ac5b37ebc",
+      "name": "rust-1.92.0-x64-gnu.tar.gz.part02"
+    },
+    {
+      "sha256": "1b9213695e3e109efec4f9986aa9b12539f955591dbddbc8d3d377cd87405807",
+      "name": "rust-1.92.0-x64-gnu.tar.gz.part03"
+    },
+    {
+      "sha256": "bfaccfedb7f2a0ff273bbc4a4fe87c51d3d4cd20011f0538c1a81845e1afb0f2",
+      "name": "rust-1.92.0-x64-gnu.tar.gz.part04"
+    },
+    {
+      "sha256": "36a180201a46b09d7cf0ffbbe11524feae29dc7d3565b89341634f3b37a9f650",
+      "name": "rust-1.92.0-x64-gnu.tar.gz.part05"
+    }
+  ],
+  "version": "1.92.0",
+  "archive_sha256": "ab7edb767aae1402d8a4e862221303ad9a1f97512099493c704ef0a64f812c73",
+  "target": "x86_64-pc-windows-gnu"
+}

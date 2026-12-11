@@ -1,0 +1,9 @@
+__pycache__/
+.venv/
+.coverage
+*.pyc
+/artifacts/
+/build/
+/dist/
+*.egg-info/
+/target/

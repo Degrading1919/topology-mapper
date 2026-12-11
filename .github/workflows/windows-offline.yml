@@ -1,0 +1,21 @@
+name: Windows offline build
+
+on:
+  push:
+    branches: [main, codex/reconstruction-engine]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  offline:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build and launch with outbound traffic blocked
+        shell: powershell
+        run: .\tools\Test-Portable.ps1 -BlockNetwork

@@ -1,0 +1,44 @@
+# Reconstruction engine architecture
+
+The [Rust integration contract](rust-integration.md) is authoritative for new development. The original Python engine remains a behavioral reference. Build and runtime dependencies must be vendored and usable on a clean x64 Windows system without network connectivity, elevation, or server infrastructure. The future native frontend invokes the engine by direct Rust calls. Reuse projects such as Batfish through suitable embedded components or local interchange artifacts.
+
+## Data flow and integration
+
+1. Import local snapshots as named text artifacts. The manifest records a SHA-256 digest of each decoded text. Files that fail decoding retain a digest of the input bytes and produce a diagnostic.
+2. Detect the dialect or accept an override. An adapter emits device, interface, routing-instance, and peer facts with source references. Implement the `Adapter` protocol and pass it through `reconstruct(..., adapters=...)` to extend parsing.
+3. Index interface names and address ownership. Retain original interface spelling alongside canonical lookup keys. Preserve conflicting hostnames as separate inventory nodes. Resolve an input observation only if its hostname identifies one device.
+4. Apply deterministic graph rules. Shared segments and route targets use nodes to avoid creating cliques. Keep missing peers as source-backed references.
+5. Export versioned, stable JSON with a source manifest, a node array, an edge array, and diagnostics. Nodes have opaque IDs, labels, and typed data. Edges have endpoints, kind, direction, rule ID, status, and references. References carry a source name and a 1-based configuration line or JSON Pointer. Diagnostics have stable codes. The graph carries no renderer state.
+
+| Evidence status | Interpretation |
+| --- | --- |
+| `configured` | Explicit local declaration or dependency. |
+| `observed` | Imported edge claim from LLDP or supplied topology. LLDP reports what was observed at capture time. A Batfish input may be manually authored, so use its source and method when interpreting the edge. |
+| `inferred` | Supplied physical evidence and compatible configuration support the relationship. |
+| `candidate` | Compatible configuration supports the relationship. Operational state remains unknown. |
+| `ambiguous` | Multiple ownership or pairing possibilities, or overlapping prefix evidence. |
+| `unresolved` | A configured reference lacks sufficient endpoint evidence. |
+
+The CLI adds evidence file manifests to the export. Python callers providing observations can append the corresponding `Source.manifest()` entries to `Graph.sources`. A diagram or project can maintain its own editable state alongside the engine export.
+
+## Scope of inference
+
+- Connected-prefix inference groups matching prefixes by site, exact VRF name, and tag or overlay class. Point-to-point-shaped prefixes produce candidates. A wider prefix with two endpoints can produce a candidate when a reciprocal AS-compatible BGP configuration supports the endpoint pair. Other wider prefixes describe possible segment membership. Separate overlapping LANs can appear identical in configuration. A site is an optional prefix scope. Use a shared scope when a connected segment spans sites.
+- A supplied wire can corroborate compatible routed adjacency through a base port or ordinary subinterface, including peers with different local VRF names. The graph preserves unknown observation endpoints and competing physical claims. Interface descriptions play no role in scoring.
+- Reciprocal BGP checks AS values, unique mutual address ownership, and a compatible explicitly configured source when present. Address-family activation, peer inheritance, default source selection, and transport state are only partially modeled.
+- Trunk continuity uses a supplied wire and intersecting explicit tagged VLAN lists. Access continuity uses explicit access configuration on both ends. VLAN and VNI assignments stay local to a device. Route-target nodes preserve configured import and export direction. MPLS-capable edges express interface intent.
+- Tunnel pairing uses reciprocal endpoint addresses and resolves explicit local source dependencies. A tunnel can itself be the source of a nested tunnel. Recursive forwarding paths, IPsec state, MPLS label switching, and NAT translations require additional modeling.
+- OpenConfig LLDP import resolves named port IDs. Chassis or MAC identity, capture freshness, and reconciliation across snapshots need additional evidence. Unsupported-syntax diagnostics use feature keywords and provide partial coverage.
+
+## Research and technology decisions
+
+Evaluate mature implementations before adding a parser, inference algorithm, graph operation, or layout feature. Try the strongest candidates on the project's fixtures and compare vendor coverage, source locations, accuracy, licensing, and offline packaging. Where an upstream implementation meets the requirements, use it behind the engine API. Revisit the existing adapters and rules with the same criteria. Keep custom code focused on provenance, evidence reconciliation, and gaps the evaluations demonstrate.
+
+| References | Decision |
+| --- | --- |
+| Batfish, Pybatfish, Fogel et al. | Adopt layered snapshot evidence and reuse Batfish Layer-1 interchange. Batfish is the primary candidate for a local backend and independent differential testing because it provides broader vendor and control-plane semantics. The Python client talks to a separate backend, which adds packaging requirements. Keep the provenance and graph contract in the engine. [Batfish](https://github.com/batfish/batfish) · [Pybatfish](https://github.com/batfish/pybatfish) · [Snapshot formats](https://github.com/batfish/pybatfish/blob/master/docs/source/formats.md) · [NSDI 2015 paper](https://www.usenix.org/conference/nsdi15/technical-sessions/presentation/fogel) |
+| Lab validation, netlab, Containerlab | Use pinned captures and independent cable annotations today. netlab and Containerlab are candidates for producing configs, cables, and operational state from one lab definition. Vendor image distribution has separate terms. [Lab validation](https://github.com/batfish/lab-validation) · [netlab](https://github.com/ipspace/netlab) · [Containerlab repository](https://github.com/srl-labs/containerlab) · [Topology format](https://containerlab.dev/manual/topo-def-file/) |
+| OpenConfig and IETF | Implement named-port LLDP evidence. OpenConfig network instances and IETF layered topology models inform normalization and future interchange. RFC 4364 informs VPN import/export direction. BGP-LS is a candidate future offline source for link-state and traffic engineering information. [OpenConfig](https://github.com/openconfig/public) · [RFC 8345](https://www.rfc-editor.org/rfc/rfc8345) · [RFC 8346](https://www.rfc-editor.org/rfc/rfc8346) · [RFC 4364](https://www.rfc-editor.org/rfc/rfc4364) · [RFC 9552](https://www.rfc-editor.org/rfc/rfc9552) |
+| NTC Templates, TextFSM, TTP, CiscoConfParse2 | NTC Templates and TextFSM fit tabular operational evidence such as CDP and LLDP output. TTP can match recurring text sections. CiscoConfParse2 is a candidate for broader hierarchical parsing. A normalization layer is still needed for source references, routing context, and vendor semantics. [NTC Templates](https://github.com/networktocode/ntc-templates) · [TextFSM](https://github.com/google/textfsm) · [TTP](https://github.com/dmulyalin/ttp) · [CiscoConfParse2](https://github.com/mpenning/ciscoconfparse2) |
+| Topologix, NetworkX, Cytoscape.js, ELK | Topologix is a precedent for a Batfish-backed topology application. NetworkX can consume the multigraph for analysis and export. Cytoscape.js and ELK remain options for visualization, compound layout, port placement, and link routing. Those choices are outside the engine API. [Topologix](https://github.com/topologix-system/Topologix) · [NetworkX](https://github.com/networkx/networkx) · [Cytoscape.js](https://github.com/cytoscape/cytoscape.js) · [ELK](https://github.com/eclipse-elk/elk) |
+| Internet Topology Zoo, Config2Spec, Internet2 | Zoo graphs can supply backbone shapes for generating configuration and scaling tests. Config2Spec mines policies with control-plane verification and data-plane analysis and publishes scenario builds. Internet2 is a candidate independent backbone corpus. Verify artifact-specific redistribution terms and ground truth coverage before incorporating those snapshots. [Internet Topology Zoo](https://github.com/mroughan/InternetTopologyZoo) · [Config2Spec paper](https://www.usenix.org/conference/nsdi20/presentation/birkner) · [Config2Spec scenarios](https://github.com/nsg-ethz/config2spec) · [Internet2 research data](https://internet2.edu/network/services-for-network-providers/transparent-operations/) |
