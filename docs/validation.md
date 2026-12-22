@@ -2,6 +2,8 @@
 
 ## Rust WAN and provider validation
 
+The [curated map comparison](curated-maps.md#measured-comparison-against-the-enterprise-example) scores 35 local switch facts from two published enterprise drawings. That check is separate from the cabling and operational metrics below.
+
 ### Original 12-lab audit
 
 Using configuration as the sole input, the Rust cabling proxy improved from 44 matches and one unmatched prediction to **52 matches, zero unmatched predictions, and three missed links**. Precision was 100% and recall was 94.5% on this split. This is a regression audit of an inspected split.

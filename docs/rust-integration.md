@@ -36,6 +36,14 @@ Parallel BGP peers now prefer compatible address ownership on a shared connected
 
 The schema version, existing Rust enum variants, public types, and callback sequence are unchanged. SR OS logical ports remain separate from physical ports. The additive `physical_port`, `sap` and `prefix_length:<address>` attributes preserve bindings and line references. SR OS logical ports with named routing instances use opaque VRF-qualified IDs as device interface map keys. Use `Interface.name` for display. The `physical_port_key` helper normalizes wire-label aliases for external evidence without renaming configured interface IDs.
 
+## Switch labels and redundancy
+
+The [curated map review](curated-maps.md) identified a correction to IOS-style inventory IDs. Spaced headers such as `interface VLAN 200` and `interface Port-channel 7` now use the same keys as `Vlan200` and `Po7`. Reconstruct old imports from their sources if a previous snapshot collapsed multiple numbered interfaces into one bare key. Display the interface name and use the canonical key for references. A limited set of interface commands also survives exports with stripped indentation.
+
+On the declaring interface, `attributes["channel_group"]` and `attributes["channel_mode"]` carry the local number and mode from simple [channel-group statements](https://www.cisco.com/c/en/us/td/docs/ios-xml/ios/interface/command/ir-cr-book.pdf#page=185). Resolve the corresponding port-channel in the same device if present. Keep each observed port pair. These facts do not establish a remote member, negotiated bundling or operational bandwidth.
+
+Each explicit numbered primary [HSRP](https://www.cisco.com/c/en/us/td/docs/routers/ios-xe/network-services/network-services/m_fhp-hsrp-0.html) declaration `standby <group> ip <IPv4>` adds a line-backed `hsrp_ipv4:<group>` fact with the virtual address as its value. The virtual IP stays out of ordinary address ownership. Group matching alone cannot join sites or determine active state. Secondary addresses, elections and platform-specific group validity are outside this subset. These are additive attributes on schema 1. Commands, callbacks and relationship enums are unchanged.
+
 ## Commands and events
 
 | In-process command | Expected output |

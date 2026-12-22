@@ -211,6 +211,8 @@ fn unsupported(words: &[&str], reference: &SourceRef, diagnostics: &mut Vec<Diag
                 | "apply-groups"
                 | "address"
                 | "switchport"
+                | "standby"
+                | "channel-group"
                 | "tunnel"
                 | "vrf"
                 | "routing-instances"
@@ -225,8 +227,24 @@ fn unsupported(words: &[&str], reference: &SourceRef, diagnostics: &mut Vec<Diag
     }
 }
 
+// Some text exports strip indentation. Keep only unambiguous interface
+// commands in that context, never a following global route or VRF definition.
+fn flat_interface_command(words: &[&str]) -> bool {
+    let words = words.strip_prefix(&["no"]).unwrap_or(words);
+    matches!(
+        words,
+        ["ip" | "ipv4" | "ipv6", "address", ..]
+            | [
+                "switchport" | "channel-group" | "standby" | "description" | "shutdown",
+                ..
+            ]
+            | ["ip", "vrf", "forwarding", _]
+            | ["vrf", "forwarding" | "member", _]
+    )
+}
+
 fn parse_cli(source: &Source, device: &mut Device, diagnostics: &mut Vec<Diagnostic>) {
-    let mut port_name = None;
+    let mut port_name: Option<String> = None;
     let mut bgp = None;
     let mut neighbor = None;
     let mut vrf = "";
@@ -254,10 +272,11 @@ fn parse_cli(source: &Source, device: &mut Device, diagnostics: &mut Vec<Diagnos
             &words,
             raw.starts_with(char::is_whitespace),
             &reference,
-            port_name,
+            port_name.as_deref(),
         );
         if !raw.starts_with(char::is_whitespace)
             && !matches!(words[0], "exit" | "exit-address-family")
+            && !(port_name.is_some() && flat_interface_command(&words))
         {
             (
                 port_name,
@@ -270,7 +289,10 @@ fn parse_cli(source: &Source, device: &mut Device, diagnostics: &mut Vec<Diagnos
             ) = (None, None, None, "", "", "", None);
         }
         match words.as_slice() {
-            ["!", ..] => continue,
+            ["!", ..] => {
+                port_name = None;
+                continue;
+            }
             ["banner", _, text, ..] => {
                 let marker_end = if text.starts_with('^') && text.len() > 1 {
                     2
@@ -291,8 +313,18 @@ fn parse_cli(source: &Source, device: &mut Device, diagnostics: &mut Vec<Diagnos
                 continue;
             }
             ["interface", name, rest @ ..] => {
-                port_name = Some(*name);
-                let port = interface(device, name, &reference);
+                let (name, rest) = match rest {
+                    [id, tail @ ..]
+                        if (name.eq_ignore_ascii_case("vlan")
+                            || name.eq_ignore_ascii_case("port-channel"))
+                            && id.parse::<u16>().is_ok() =>
+                    {
+                        (format!("{name} {id}"), tail)
+                    }
+                    _ => (name.to_string(), rest),
+                };
+                let port = interface(device, &name, &reference);
+                port_name = Some(name);
                 if let ["vrf", name] = rest {
                     port.vrf = (*name).into();
                 }
@@ -314,6 +346,7 @@ fn parse_cli(source: &Source, device: &mut Device, diagnostics: &mut Vec<Diagnos
                 continue;
             }
             ["exit" | "exit-address-family"] => {
+                port_name = None;
                 if words[0] == "exit-address-family" {
                     bgp_vrf = base_bgp_vrf;
                 }
@@ -322,7 +355,7 @@ fn parse_cli(source: &Source, device: &mut Device, diagnostics: &mut Vec<Diagnos
             }
             _ => {}
         }
-        if let Some(name) = port_name {
+        if let Some(name) = port_name.as_deref() {
             let port = interface(device, name, &reference);
             match words.as_slice() {
                 ["ip" | "ipv4" | "ipv6", "address", value, rest @ ..] => {
@@ -363,6 +396,39 @@ fn parse_cli(source: &Source, device: &mut Device, diagnostics: &mut Vec<Diagnos
                     attribute(port, "access_vlan", vlan, &reference)
                 }
                 ["no", "switchport"] => attribute(port, "switchport_disabled", "true", &reference),
+                [
+                    "channel-group",
+                    id,
+                    "mode",
+                    mode @ ("active" | "passive" | "on" | "auto" | "desirable"),
+                ] if id.parse::<u16>().is_ok_and(|n| n > 0) => {
+                    attribute(port, "channel_group", id, &reference);
+                    attribute(port, "channel_mode", mode, &reference);
+                }
+                ["no", "channel-group", ids @ ..]
+                    if ids.is_empty()
+                        || matches!(ids, [id] if port.attributes.get("channel_group").is_some_and(|f| f.value == *id)) =>
+                {
+                    port.attributes.remove("channel_group");
+                    port.attributes.remove("channel_mode");
+                }
+                // A virtual address is a local declaration. It does not
+                // identify a physical owner, an active router or a shared LAN.
+                ["standby", group, "ip", vip]
+                    if group.parse::<u16>().is_ok_and(|n| n <= 4095)
+                        && vip.parse::<Ipv4Addr>().is_ok() =>
+                {
+                    attribute(port, &format!("hsrp_ipv4:{group}"), vip, &reference);
+                }
+                ["no", "standby", group] | ["no", "standby", group, "ip"] => {
+                    port.attributes.remove(&format!("hsrp_ipv4:{group}"));
+                }
+                ["no", "standby", group, "ip", vip] => {
+                    let key = format!("hsrp_ipv4:{group}");
+                    if port.attributes.get(&key).is_some_and(|f| f.value == *vip) {
+                        port.attributes.remove(&key);
+                    }
+                }
                 ["ip", "nat", mode @ ("inside" | "outside")] => {
                     attribute(port, "nat_role", mode, &reference)
                 }

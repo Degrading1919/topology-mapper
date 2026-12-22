@@ -236,6 +236,13 @@ pub enum Event {
 
 pub fn interface_key(input: &str) -> String {
     let name = input.trim().to_ascii_lowercase();
+    // IOS permits a space before the number. Preserve the source spelling
+    // in Interface.name, but compare these like their compact forms.
+    if let Some((kind @ ("vlan" | "port-channel"), number)) = name.split_once(char::is_whitespace)
+        && let Ok(id) = number.trim().parse::<u16>()
+    {
+        return format!("{kind}{id}");
+    }
     let prefix_end = name
         .find(|c: char| !c.is_ascii_alphabetic())
         .unwrap_or(name.len());

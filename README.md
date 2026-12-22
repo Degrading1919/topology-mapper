@@ -11,6 +11,8 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Launch.ps1 .\configs -
 
 You can run `dist\TopologyMapper\topology-mapper.exe` directly or copy the whole output folder onto another x64 Windows computer. The build uses the compiler, linker and dependency sources checked into the repository. It requires no separate installation, elevation, Internet connection, or server. See the [Rust integration contract](docs/rust-integration.md) for the current engine and its frontend API.
 
+See the [professional network map review](docs/curated-maps.md) for 13 published drawings, the evidence behind their labels and a reproducible comparison with the Rust engine.
+
 ## Python reference prototype
 
 The following commands and validation report apply to the earlier Python implementation. Python is unnecessary for building or using the Rust engine.
