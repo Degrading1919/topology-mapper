@@ -4,12 +4,14 @@ mod lldp;
 mod model;
 mod parser;
 mod rules;
+mod source_index;
 mod wan;
 
 pub use lldp::openconfig_lldp;
 pub use model::*;
 pub use parser::BuiltinAdapters;
 use petgraph::{algo::kosaraju_scc, graph::UnGraph};
+pub use source_index::{ConfigIndex, ConfigRecord, index_config};
 use std::collections::BTreeMap;
 pub use wan::*;
 

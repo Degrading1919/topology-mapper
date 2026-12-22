@@ -1,0 +1,7 @@
+{
+  "source": "https://github.com/jesustovaarr/huawei-ensp-networking-labs/tree/5fa1eac98bdbbf1cd5c6c3cc053e558b8d103e5b/02-eth-trunk-link-aggregation",
+  "members": {
+    "S1":["gigabitethernet0/0/1","gigabitethernet0/0/2","gigabitethernet0/0/3"],
+    "S2":["gigabitethernet0/0/1","gigabitethernet0/0/2","gigabitethernet0/0/3"]
+  }
+}

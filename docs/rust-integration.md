@@ -18,6 +18,8 @@ assert_eq!(snapshot.schema_version, 1);
 
 ## Canonical network model
 
+The [vendor import guide](vendor-import.md) documents the additional automatic RouterOS, PAN-OS XML and set, FortiOS, Huawei VRP and ScreenOS adapters. Use the default `Format::Auto`. Existing explicit format hints are unchanged. The adapters extend schema 1 using interface facts and reserved logical records. Use [source indexing](vendor-import.md#evidence-and-source-inspection) to locate additional fields without exporting raw configuration values.
+
 | Type | Contract |
 | --- | --- |
 | `Source` | Stable caller-owned ID, decoded text, dialect hint, and a scope for prefix evidence. Retain original artifacts so users can inspect their evidence. |
@@ -49,6 +51,7 @@ Each explicit numbered primary [HSRP](https://www.cisco.com/c/en/us/td/docs/rout
 | In-process command | Expected output |
 | --- | --- |
 | `reconstruct(sources, observations)` | Complete snapshot including diagnostics. Uses built-in adapters. |
+| `index_config(&source, &snapshot)` | Versioned record and field spans for one original source. The caller retains the unchanged decoded text. |
 | `reconstruct_with(sources, observations, adapter, callback)` | Same output with an adapter override and synchronous progress events. |
 | `batfish_layer1(&source)` | Found physical observations with JSON Pointers, or a decoding/shape error. |
 | `openconfig_lldp(&source, local_device)` | Named-port observations from an offline OpenConfig LLDP state export. Records without a remote system name and an interface-name port ID are skipped. |
@@ -57,7 +60,7 @@ Each explicit numbered primary [HSRP](https://www.cisco.com/c/en/us/td/docs/rout
 
 `SourceParsed { completed, total }` is emitted once per unique source ID in sorted order, including rejected IDs. `InventoryReady { devices }` follows parsing. `Complete { relationships, diagnostics }` precedes the return of the final snapshot. The current API has no incremental mutations or cancellation.
 
-The diagnostic CLI accepts `topology-mapper <CONFIG-FILE-OR-DIRECTORY> [--batfish-layer1 FILE] [--wan-analysis] [-o FILE]`. It reads UTF-8 configurations and outputs JSON to stdout or a new file. The optional WAN flag selects the analysis report. Exit code 0 indicates a completed snapshot, including snapshots with diagnostics. Exit code 2 indicates an argument, file, or evidence decoding error. The frontend does not need to run the executable.
+The diagnostic CLI accepts `topology-mapper <CONFIG-FILE-OR-DIRECTORY> [--batfish-layer1 FILE] [--wan-analysis | --source-index] [-o FILE]`. It reads UTF-8 configurations and outputs JSON to stdout or a new file. Select one optional report or omit both switches for the snapshot. Exit code 0 indicates a completed snapshot, including snapshots with diagnostics. Exit code 2 indicates an argument, file, or evidence decoding error. The frontend does not need to run the executable.
 
 ## Offline build contract
 

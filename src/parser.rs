@@ -6,12 +6,27 @@ use std::{
     path::Path,
 };
 mod sros;
+mod vendors;
 mod wan;
 
 pub struct BuiltinAdapters;
 
 impl Adapter for BuiltinAdapters {
     fn parse(&self, source: &Source) -> (Option<Device>, Vec<Diagnostic>) {
+        if source.text.starts_with('\u{feff}') {
+            let text = source.text.trim_start_matches('\u{feff}');
+            return self.parse(&Source {
+                name: source.name.clone(),
+                text: text.into(),
+                format: source.format,
+                scope: source.scope.clone(),
+            });
+        }
+        if source.format == Format::Auto
+            && let Some(parsed) = vendors::detect(source)
+        {
+            return parsed;
+        }
         if source.format == Format::Auto && sros::detect(&source.text) {
             return sros::parse(source);
         }
@@ -46,7 +61,8 @@ impl Adapter for BuiltinAdapters {
             }
             Format::Auto
                 if source.text.lines().any(|line| {
-                    line.starts_with("hostname ") || line.starts_with("interface ")
+                    line.trim_start().starts_with("hostname ")
+                        || line.trim_start().starts_with("interface ")
                 }) =>
             {
                 Format::Cli
@@ -395,6 +411,17 @@ fn parse_cli(source: &Source, device: &mut Device, diagnostics: &mut Vec<Diagnos
                 ["switchport", "access", "vlan", vlan] => {
                     attribute(port, "access_vlan", vlan, &reference)
                 }
+                ["switchport", "trunk", "native", "vlan", id] => {
+                    attribute(port, "native_vlan", id, &reference)
+                }
+                ["switchport", "trunk", "allowed", "vlan", values @ ..] if !values.is_empty() => {
+                    attribute(
+                        port,
+                        &format!("trunk_allowed:{}", i + 1),
+                        &values.join(" "),
+                        &reference,
+                    )
+                }
                 ["no", "switchport"] => attribute(port, "switchport_disabled", "true", &reference),
                 [
                     "channel-group",
@@ -588,6 +615,7 @@ fn parse_junos(
     let mut local_as = BTreeMap::new();
     let mut wan = wan::JunosWan::default();
     let mut records = Vec::new();
+    let mut vlans = BTreeMap::new();
     if hierarchical {
         sros::commands(
             source,
@@ -604,6 +632,13 @@ fn parse_junos(
             let raw = raw.trim_start().strip_prefix("set ")?;
             Some((raw.split_whitespace().collect::<Vec<_>>(), i + 1))
         }));
+    }
+    for (words, line) in &records {
+        if let ["vlans", name, "vlan-id", id] = words.as_slice()
+            && id.parse::<u16>().is_ok()
+        {
+            vlans.insert(*name, (*id, source.at(*line)));
+        }
     }
     for (words, line) in records {
         let reference = source.at(line);
@@ -636,6 +671,24 @@ fn parse_junos(
                         address(port, prefix, None, &reference, diagnostics)
                     }
                     ["vlan-id", tag] => attribute(port, "dot1q", tag, &reference),
+                    [
+                        "family",
+                        "ethernet-switching",
+                        "interface-mode" | "port-mode",
+                        mode,
+                    ] => attribute(port, "switchport_mode", mode, &reference),
+                    [
+                        "family",
+                        "ethernet-switching",
+                        "vlan",
+                        "members",
+                        members @ ..,
+                    ] => {
+                        for member in members.iter().filter(|m| !matches!(**m, "[" | "]")) {
+                            let id = vlans.get(member).map_or(*member, |v| v.0);
+                            attribute(port, &format!("vlan_member:{id}"), id, &reference);
+                        }
+                    }
                     ["tunnel", key @ ("source" | "destination"), value, ..] => {
                         attribute(port, &format!("tunnel_{key}"), value, &reference)
                     }
@@ -646,6 +699,13 @@ fn parse_junos(
                 let port = interface(device, name, &reference);
                 port.vrf = vrf.into();
                 attribute(port, "vrf", vrf, &reference);
+            }
+            ["vlans", name, "l3-interface", svi] if vrf.is_empty() => {
+                if let Some((id, r)) = vlans.get(name) {
+                    let port = interface(device, svi, &reference);
+                    attribute(port, "svi_vlan", id, r);
+                    attribute(port, "vlan_binding", name, &reference);
+                }
             }
             ["vrf-target", value] if !vrf.is_empty() => {
                 route_target(device, vrf, "both", value, reference)
@@ -700,6 +760,27 @@ fn parse_junos(
                 }
             }
             _ => unsupported(path, &reference, diagnostics),
+        }
+    }
+    for port in device.interfaces.values_mut() {
+        if port
+            .attributes
+            .get("switchport_mode")
+            .is_some_and(|m| m.value == "access")
+        {
+            let mut members = port
+                .attributes
+                .iter()
+                .filter(|(k, _)| k.starts_with("vlan_member:"));
+            if let Some((_, fact)) = members.next()
+                && members.next().is_none()
+                && fact
+                    .value
+                    .parse::<u16>()
+                    .is_ok_and(|v| (1..=4094).contains(&v))
+            {
+                port.attributes.insert("access_vlan".into(), fact.clone());
+            }
         }
     }
     wan.finish(device, diagnostics);

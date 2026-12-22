@@ -1,0 +1,23 @@
+{
+  "source": "https://github.com/tylalin/mt-ospf/blob/82e0544083fdd90e098c97459e3b50a5b8fc4557/mt-ospf.clab.yml",
+  "router_links": [
+    ["rt2:ether3","rt3:ether3"],
+    ["rt2:ether4","rt4:ether2"],
+    ["rt2:ether5","rt5:ether2"],
+    ["rt2:ether6","rt6:ether2"],
+    ["rt3:ether4","rt7:ether2"],
+    ["rt3:ether5","rt8:ether2"],
+    ["rt3:ether6","rt9:ether2"]
+  ],
+  "other_links": [
+    ["rt1:ether2","sw1:ether2"],
+    ["rt2:ether2","sw1:ether3"],
+    ["rt3:ether2","sw1:ether4"],
+    ["pc1:ether2","rt4:ether3"],
+    ["pc2:ether2","rt5:ether3"],
+    ["pc3:ether2","rt6:ether3"],
+    ["pc4:ether2","rt7:ether3"],
+    ["pc5:ether2","rt8:ether3"],
+    ["pc6:ether2","rt9:ether3"]
+  ]
+}

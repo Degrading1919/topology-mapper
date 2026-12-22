@@ -84,6 +84,26 @@ fn published_switch_labels_match_both_drawings() {
         )
     });
     let snapshot = reconstruct(&sources, &[]);
+    assert_eq!(snapshot.devices.len(), 9);
+    for i in 1..=2 {
+        let firewall = &snapshot.devices[&format!("fw{i}")];
+        assert_eq!(firewall.platform, "screenos");
+        let outside = &firewall.interfaces["ethernet0/1"];
+        assert_eq!(outside.addresses.len(), 1);
+        assert_eq!(outside.addresses[0].ip.to_string(), "10.0.0.1");
+        assert_eq!(
+            outside.attributes["manage_ip"].value,
+            format!("10.0.0.{}", i + 1)
+        );
+        assert_eq!(
+            firewall.interfaces["ethernet0/1.101"].attributes["dot1q"].value,
+            "101"
+        );
+        assert_eq!(
+            firewall.interfaces["ethernet0/2"].attributes["manage_ip"].value,
+            format!("10.0.0.{}", i + 17)
+        );
+    }
     // Compare exact endpoint tuples, not just the number of addresses.
     let mut actual = BTreeSet::new();
     for (id, device) in &snapshot.devices {

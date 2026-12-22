@@ -1,0 +1,4 @@
+{"edges":[
+  {"node1":{"hostname":"access.cfg","interfaceName":"Gi1/0/1"},
+   "node2":{"hostname":"pe.vrp","interfaceName":"GigabitEthernet0/0/3"}}
+]}

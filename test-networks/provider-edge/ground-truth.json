@@ -1,0 +1,10 @@
+{
+  "platforms": {"pe.vrp":"huawei_vrp","ce.rsc":"routeros","border.junos":"junos_set","access.cfg":"ios_style"},
+  "bgp": [
+    ["border.junos:ge-0/0/0.0", "pe.vrp:gigabitethernet0/0/2"],
+    ["ce.rsc:ether1", "pe.vrp:gigabitethernet0/0/1"]
+  ],
+  "lan_prefix": "10.44.1.0/24",
+  "before_wire": [["access.cfg:vlan110"],["border.junos:irb.110"],["pe.vrp:vlanif110"]],
+  "after_wire": [["access.cfg:vlan110","pe.vrp:vlanif110"],["border.junos:irb.110"]]
+}

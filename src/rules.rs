@@ -47,6 +47,10 @@ fn lan_attachment(port: &Interface) -> bool {
         || property(port, "switchport_mode") == Some("access")
         || property(port, "record_kind") == Some("bridge")
         || property(port, "vxlan_vlan").is_some()
+        || property(port, "svi_vlan").is_some()
+        || property(port, "interface_kind") == Some("bridge")
+        || property(port, "dhcp_role") == Some("server")
+        || property(port, "interface_role") == Some("lan")
         || ["vlan", "irb", "bdi", "bvi"].iter().any(|prefix| {
             key.strip_prefix(prefix).is_some_and(|suffix| {
                 suffix.starts_with(|ch: char| ch.is_ascii_digit() || ch == '.')
@@ -709,7 +713,23 @@ impl<'a> Rules<'a> {
                 );
             }
         }
-        for ((_, _, _, prefix), members) in groups {
+        // For wider subnets require reciprocal next hops, plus at least
+        // one host route to a unique address of the opposite router.
+        let mut routes = BTreeMap::<(&str, &str, IpAddr), Vec<(&SourceRef, IpNet)>>::new();
+        for (id, device) in self.devices {
+            for p in device.interfaces.values().filter(|p| !p.disabled) {
+                if let Some(next) = p.attributes.get("route_next")
+                    && let Ok(ip) = next.value.parse()
+                    && let Some(net) = property(p, "route_prefix").and_then(|s| s.parse().ok())
+                {
+                    routes
+                        .entry((id, &p.vrf, ip))
+                        .or_default()
+                        .push((&next.reference, net));
+                }
+            }
+        }
+        for ((_, vrf, _, prefix), members) in groups {
             if members
                 .keys()
                 .map(|key| key.0)
@@ -743,7 +763,41 @@ impl<'a> Rules<'a> {
                     continue;
                 }
                 let protocol = peers.get(&(pair.0, pair.1, prefix));
-                if two_point || protocol.is_some() {
+                let static_refs = (|| {
+                    if two_point
+                        || protocol.is_some()
+                        || self.owners.get(&x.ip)?.len() != 1
+                        || self.owners.get(&y.ip)?.len() != 1
+                    {
+                        return None;
+                    }
+                    let forward = routes.get(&(a.0, vrf, y.ip))?;
+                    let reverse = routes.get(&(b.0, vrf, x.ip))?;
+                    for (entries, peer) in [(forward, b), (reverse, a)] {
+                        for (via, net) in entries {
+                            let ip = net.addr();
+                            if ip.is_ipv4() != x.ip.is_ipv4()
+                                || prefix.contains(&ip)
+                                || net.prefix_len() != if ip.is_ipv4() { 32 } else { 128 }
+                            {
+                                continue;
+                            }
+                            if let Some([(owner, addr)]) = self.owners.get(&ip).map(Vec::as_slice)
+                                && owner.0 == peer.0
+                                && self.port(*owner).vrf == vrf
+                            {
+                                return Some(vec![
+                                    forward[0].0.clone(),
+                                    reverse[0].0.clone(),
+                                    (*via).clone(),
+                                    addr.reference.clone(),
+                                ]);
+                            }
+                        }
+                    }
+                    None
+                })();
+                if two_point || protocol.is_some() || static_refs.is_some() {
                     if let (Some(left), Some(_)) = (wire_peers.get(&a), wire_peers.get(&b))
                         && !left.contains(&b)
                     {
@@ -756,9 +810,12 @@ impl<'a> Rules<'a> {
                         ));
                         continue;
                     }
-                    let (refs, rule) = match (two_point, protocol) {
-                        (false, Some(refs)) => {
+                    let (refs, rule) = match (two_point, protocol, static_refs.as_deref()) {
+                        (false, Some(refs), _) => {
                             (refs.as_slice(), "reciprocal_bgp_and_connected_prefix")
+                        }
+                        (false, None, Some(refs)) => {
+                            (refs, "reciprocal_static_next_hops_and_host_route")
                         }
                         _ => (&[][..], "point_to_point_prefix"),
                     };
@@ -1090,17 +1147,21 @@ impl<'a> Rules<'a> {
         let source = property(interface, "tunnel_source");
         let source_address = source.and_then(|value| value.parse::<IpAddr>().ok());
         let source_port = source.map(interface_key);
+        let bound = property(interface, "tunnel_interface").map(interface_key);
         let mut result = BTreeMap::new();
         for (name, port) in &self.devices[key.0].interfaces {
             let candidate = Key(key.0, name);
+            // A VPN bound to the same WAN port is not a second WAN
+            // address. Only an explicit tunnel source can select it.
+            let child = !tunnel(port)
+                && property(port, "parent").is_some_and(|parent| {
+                    source_port.as_deref() == Some(interface_key(parent).as_str())
+                });
             if candidate == key
                 || port.vrf != vrf
                 || !self.enabled(candidate)
-                || (source_address.is_none()
-                    && source_port.as_deref() != Some(name)
-                    && !property(port, "parent").is_some_and(|name| {
-                        source_port.as_deref() == Some(interface_key(name).as_str())
-                    }))
+                || (source_address.is_some() && bound.as_ref().is_some_and(|id| id != name))
+                || (source_address.is_none() && source_port.as_deref() != Some(name) && !child)
             {
                 continue;
             }

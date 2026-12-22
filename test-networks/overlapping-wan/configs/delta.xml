@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<config version="11.0.0">
+  <devices>
+    <entry name="localhost.localdomain">
+      <deviceconfig><system><hostname>edge</hostname></system></deviceconfig>
+      <network>
+        <interface>
+          <ethernet>
+            <entry name="ethernet1/1">
+              <layer3><ip><entry name="192.0.2.40/24"/></ip></layer3>
+            </entry>
+            <entry name="ethernet1/2">
+              <layer3><units><entry name="ethernet1/2.10">
+                <tag>10</tag>
+                <ip><entry name="10.10.10.1/24"/></ip>
+              </entry></units></layer3>
+            </entry>
+          </ethernet>
+          <tunnel><units><entry name="tunnel.1">
+            <ip><entry name="172.18.1.2/30"/></ip>
+          </entry></units></tunnel>
+        </interface>
+        <virtual-router>
+          <entry name="default"><interface>
+            <member>ethernet1/1</member>
+            <member>ethernet1/2.10</member>
+            <member>tunnel.1</member>
+          </interface></entry>
+        </virtual-router>
+        <ike><gateway><entry name="gw">
+          <local-address><interface>ethernet1/1</interface></local-address>
+          <peer-address><ip>192.0.2.30</ip></peer-address>
+        </entry></gateway></ike>
+        <tunnel><ipsec><entry name="transport">
+          <auto-key><ike-gateway><entry name="gw"/></ike-gateway></auto-key>
+          <tunnel-interface>tunnel.1</tunnel-interface>
+        </entry></ipsec></tunnel>
+      </network>
+    </entry>
+  </devices>
+</config>

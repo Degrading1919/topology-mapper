@@ -1,0 +1,12 @@
+{
+  "platforms": {"alpha.rsc":"routeros","bravo.ios":"ios_style","charlie.conf":"fortios","delta.xml":"panos_xml"},
+  "lan_prefix": "10.10.10.0/24",
+  "separate_gateways": ["alpha.rsc:inside", "bravo.ios:gigabitethernet0/1.10", "charlie.conf:inside", "delta.xml:ethernet1/2.10"],
+  "configured_peers": [
+    ["gre","alpha.rsc","bravo.ios"],
+    ["ipsec","alpha.rsc","charlie.conf"],
+    ["ipsec","charlie.conf","delta.xml"]
+  ],
+  "observed_wires": 0,
+  "reachability": "unknown"
+}

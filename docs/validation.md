@@ -2,6 +2,8 @@
 
 ## Rust WAN and provider validation
 
+[Vendor import validation](vendor-import.md#measured-results) adds five checked-in networks and two external firewall scenarios. The current suite has 30 standard tests and eight optional checks. The in-repository inputs include 21 MIT-licensed lab exports and eight project-authored files. Run the tests in [test-networks](../test-networks/README.md) offline through the normal portable build.
+
 The [curated map comparison](curated-maps.md#measured-comparison-against-the-enterprise-example) scores 35 local switch facts from two published enterprise drawings. That check is separate from the cabling and operational metrics below.
 
 ### Original 12-lab audit

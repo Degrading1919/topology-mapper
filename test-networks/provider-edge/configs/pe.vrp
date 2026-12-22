@@ -1,0 +1,30 @@
+!Software Version V200R019C10
+#
+sysname core
+#
+vlan batch 110
+#
+interface GigabitEthernet0/0/1
+ undo portswitch
+ ip address 198.51.100.1 255.255.255.252
+#
+interface GigabitEthernet0/0/2
+ undo portswitch
+ ip address 198.51.100.5 30
+#
+interface GigabitEthernet0/0/3
+ port link-type access
+ port default vlan 110
+#
+interface Vlanif110
+ ip address 10.44.1.1 255.255.255.0
+#
+bgp 64512
+ peer 198.51.100.2 as-number 64513
+ peer 198.51.100.6 as-number 64514
+ #
+ ipv4-family unicast
+  peer 198.51.100.2 enable
+  peer 198.51.100.6 enable
+#
+return

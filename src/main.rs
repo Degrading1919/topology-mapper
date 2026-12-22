@@ -4,9 +4,9 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
 };
-use topology_mapper_engine::{Source, analyze_wan, batfish_layer1, reconstruct};
+use topology_mapper_engine::{Source, analyze_wan, batfish_layer1, index_config, reconstruct};
 
-const USAGE: &str = "Usage: topology-mapper <CONFIG-FILE-OR-DIRECTORY> [--batfish-layer1 FILE] [--wan-analysis] [-o FILE]";
+const USAGE: &str = "Usage: topology-mapper <CONFIG-FILE-OR-DIRECTORY> [--batfish-layer1 FILE] [--wan-analysis | --source-index] [-o FILE]";
 
 fn collect(path: &Path, base: &Path, sources: &mut Vec<Source>) -> io::Result<()> {
     if path.is_dir() {
@@ -18,7 +18,20 @@ fn collect(path: &Path, base: &Path, sources: &mut Vec<Source>) -> io::Result<()
                 extension.to_str().is_some_and(|extension| {
                     matches!(
                         extension.to_ascii_lowercase().as_str(),
-                        "txt" | "cfg" | "conf" | "set" | "frr" | "ios" | "junos"
+                        "txt"
+                            | "cfg"
+                            | "conf"
+                            | "set"
+                            | "frr"
+                            | "ios"
+                            | "junos"
+                            | "rsc"
+                            | "xml"
+                            | "config"
+                            | "vrp"
+                            | "panos"
+                            | "fortios"
+                            | "cli"
                     )
                 })
             });
@@ -64,8 +77,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut output = None;
     let mut layer1 = None;
     let mut wan = false;
+    let mut index = false;
     while let Some(flag) = args.next() {
-        if flag == "--wan-analysis" && !wan {
+        if flag == "--source-index" && !wan && !index {
+            index = true;
+            continue;
+        }
+        if flag == "--wan-analysis" && !wan && !index {
             wan = true;
             continue;
         }
@@ -104,7 +122,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Box::new(io::stdout().lock())
     };
-    if wan {
+    if index {
+        sources.sort_by(|a, b| a.name.cmp(&b.name));
+        let report = sources
+            .iter()
+            .map(|s| index_config(s, &snapshot))
+            .collect::<Vec<_>>();
+        serde_json::to_writer_pretty(&mut writer, &report)?;
+    } else if wan {
         serde_json::to_writer_pretty(&mut writer, &analyze_wan(&snapshot))?;
     } else {
         serde_json::to_writer_pretty(&mut writer, &snapshot)?;

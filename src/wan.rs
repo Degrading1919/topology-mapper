@@ -97,6 +97,7 @@ fn vlan(port: &Interface) -> Option<u16> {
     }
     let svi = interface_key(&port.name);
     property(port, "vxlan_vlan")
+        .or_else(|| property(port, "svi_vlan"))
         .or_else(|| {
             if property(port, "switchport_mode") == Some("access") {
                 property(port, "access_vlan")
@@ -150,9 +151,20 @@ fn lan_domains(snapshot: &Snapshot) -> Vec<LanDomain> {
             .extend(edge.references.iter().cloned());
     }
     let mut domains = BTreeMap::<(usize, String), LanDomain>::new();
+    // A shared provider subnet can have many gateway endpoints. A
+    // transport-only prefix remains in the snapshot, outside payload LANs.
+    let transport: BTreeSet<_> = snapshot
+        .relationships
+        .iter()
+        .filter(|e| e.kind == RelationshipKind::TunnelSource)
+        .map(|e| &e.b)
+        .collect();
     for edge in &snapshot.relationships {
         if edge.kind != RelationshipKind::PrefixMembership || edge.rule != "local_prefix_attachment"
         {
+            continue;
+        }
+        if edge.status == Status::Candidate && transport.contains(&edge.a) {
             continue;
         }
         let (Endpoint::Interface { .. }, Endpoint::PrefixSegment { prefix, .. }) =
@@ -181,7 +193,7 @@ fn lan_domains(snapshot: &Snapshot) -> Vec<LanDomain> {
         domain.attachments.push(edge.a.clone());
         domain.references.extend(edge.references.iter().cloned());
         if let Some((_, port)) = interface(snapshot, &edge.a) {
-            for key in ["access_vlan", "vxlan_vlan"] {
+            for key in ["access_vlan", "vxlan_vlan", "svi_vlan", "vlan_binding"] {
                 if let Some(fact) = port.attributes.get(key) {
                     domain.references.push(fact.reference.clone());
                 }

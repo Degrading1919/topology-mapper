@@ -1,2 +1,5 @@
 vendor/crates/** -text
 vendor/toolchain/*.part* binary
+test-networks/routeros-ospf/configs/** -text
+test-networks/vrp-routing/configs/** -text
+test-networks/vrp-bundles/configs/** -text

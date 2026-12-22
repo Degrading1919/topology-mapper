@@ -4,6 +4,8 @@ Continue development of Topology Mapper’s in-process Rust reconstruction engin
 
 ## Current baseline
 
+Read the [vendor import update](vendor-import.md) and [offline cases](../test-networks/README.md) first. They supersede the historical test totals below. Automatic adapters now cover selected RouterOS, Huawei VRP, FortiOS, PAN-OS and ScreenOS fields. Preserve the source index and schema 1 integration. The standard suite has 30 tests plus eight optional checks.
+
 - `src/lib.rs` exposes `reconstruct` and `reconstruct_with`, with source references, diagnostics, and typed relationships. `src/wan.rs` adds `analyze_wan(&Snapshot)`. The CLI exposes the same separate report with `--wan-analysis`. The canonical `Snapshot` schema is still version 1. Read [Rust integration](rust-integration.md) and [WAN analysis](wan-analysis.md) first.
 - Addressing domains are anchored to stable source IDs and local attachments. Identical private prefixes, VLAN IDs, VRF names, and hostnames do not join independent LANs. Positive physical and switching evidence can join local attachments. Reciprocal static VXLAN declarations appear as candidate extensions and stay separate from the physically supported partition.
 - The WAN pass handles selected mixed IOS-style and Junos route-based IPsec, IOS crypto maps with simple IPv4 selectors, reciprocal GRE, nested carriers, configured mGRE/NHRP hub mappings, and static IPv4 source NAT. Hierarchical Junos syntax is supported for the extracted subset. The report separates configured tunnel intent, limited transport viability, and actual inter-LAN reachability, which currently stays unknown. Nokia SR OS MD-CLI and the earlier OSPF, BGP, and LDP rules remain available.
