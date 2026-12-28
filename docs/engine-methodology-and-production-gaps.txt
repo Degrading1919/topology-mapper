@@ -1,0 +1,698 @@
+TOPOLOGY MAPPER
+Reconstruction engine methodology, measured results and production gaps
+28 December 2026
+
+Repository     https://github.com/Degrading1919/topology-mapper
+Branch         codex/reconstruction-engine
+Engine basis   5cace4033cd07f5a4800b6bb10d5640012802a7f
+Scope          Offline Rust library, diagnostic CLI, tests and Windows packaging
+
+This is a technical record of the implementation at the revision above. The
+source files, test names and commands identify how to repeat the work. Section 1
+explains the outstanding engineering work. Sections 2-6 describe what I built.
+Sections 7-9 give the measurements, reproduction steps and revision history.
+
+
+1. WHAT REMAINS BEFORE PRODUCTION USE
+=====================================
+
+"The broader production engine still needs expanded vendor syntax coverage,
+more comprehensive VPN and NAT modeling, and additional independent validation."
+
+A concrete example explains all three gaps. Four gateways in the included
+overlapping-wan case call themselves "edge". Each has 10.10.10.1/24 on VLAN 10.
+The engine identifies four owners, four separate LANs and three candidate VPN
+or GRE pairs. It cannot establish whether a host at one site can contact a
+host using the same address at another site. To answer that question we need
+the effective routing and translation rules in each direction and evidence
+about the actual network state.
+
+1A. Vendor syntax coverage
+
+A reader can recognize a backup and still miss a statement that changes its
+meaning. A Junos group might supply the only address on a unit. A FortiGate
+object might contain the networks selected by a policy. A switch may have
+several changes to its allowed VLAN list. Missing the inherited value, group
+membership or last change can produce a plausible but wrong network.
+
+Recommended work, in order
+
+  1. Inventory unsupported topology-relevant constructs by platform, software
+     release and export type. Record examples with an independent expected
+     result. Separate unrecognized fields, recognized but unsupported values,
+     unresolved references, and valid values with no topology implication.
+  2. Add scoped mappings for simple fields. For inherited or ordered commands,
+     retain the original declarations and compute effective values in a second
+     pass. Preserve the references that supplied or overrode each value.
+  3. Test a positive case, the same word in an unrelated block, withdrawal or
+     override, malformed input, and a duplicate-address case. Compare the
+     resulting relationships as well as the extracted fields.
+  4. Report coverage per feature and release. A file that opens successfully
+     or has no diagnostic can still contain unmodeled commands.
+
+1B. VPNs and network address translation (NAT)
+
+A configured peer, a plausible transport path, an established security
+association and delivery of a specific packet answer four different questions.
+The current report covers the first two to a limited extent. It leaves actual
+inter-LAN reachability unknown.
+
+For example, a policy could translate site A's 10.10.10.9 to 172.21.0.9 for
+one destination, exempt it for another, and share a public IP using different
+ports for Internet traffic. An IP-only alias cannot determine which rule
+applies. A gateway address that appears in an IPsec selector can identify a
+candidate LAN without proving that every host on that LAN uses the tunnel.
+
+Proposed implementation
+
+  1. Represent ordered policy rules, address and service groups, zones, routing
+     instances, ingress and egress bindings, exclusions, enabled state, and
+     evidence for every term. Detect missing objects and reference cycles.
+  2. Evaluate a specified flow using its source and destination addresses,
+     protocol, ports, direction and local context. Keep the original and
+     translated tuples at every stage. Model platform-specific processing
+     order, source and destination NAT, port translation, pools, exemptions,
+     twice NAT and return traffic. Preserve multiple possible outcomes when
+     a pool selection or session binding is unavailable.
+  3. Resolve routes through intermediate routers in the correct routing table.
+     Account for recursive next hops, route preference, equal-cost alternatives,
+     policy routing, filters and route leaks. Bound recursion and report cycles.
+     Missing provider configurations should leave a gap in the path.
+  4. Correlate the effective traffic selectors with the appropriate packet
+     tuple. Check supported IKE and IPsec parameters and tunnel bindings.
+     Incorporate dynamic peer registrations, security associations, route
+     tables and translation sessions from timestamped offline captures.
+  5. Test both directions independently. A permitted forward path can have
+     a missing or asymmetric return path. Preserve configured, modeled and
+     observed results separately. An observed success applies to the tested
+     flow, direction and time.
+
+ISP coverage also needs independently checked MPLS label paths, VPN route
+distribution, EVPN membership and forwarding, and richer IGP and BGP policy
+semantics. An interface with MPLS enabled or a matching route target cannot
+establish an end-to-end service.
+
+1C. Independent validation
+
+Most examples are now known to the developers. Repeating them checks for
+regressions. Estimating accuracy on new operators requires a fresh evaluation.
+
+  1. Freeze the engine revision and expected scoring rules. Obtain additional
+     licensed or authorized, sanitized networks. Split by operator, network
+     family and template lineage so near-identical exports stay together.
+  2. Have an independent reviewer label cables, L2 domains, routing neighbors,
+     tunnel ends, translation outcomes and directional test flows before
+     inspecting predictions. Record missing observations and capture times.
+  3. Run separate configuration-only and evidence-assisted evaluations.
+     Never score an input cable as an independently discovered cable.
+  4. Score each layer separately. For duplicate addressing, count falsely
+     joined independent LAN pairs and falsely separated shared LAN pairs.
+     Include known disconnected pairs, deliberately stretched L2 domains,
+     missing gateways, deceptive labels, dynamic peers and nested VPNs.
+  5. Publish matches, extra predictions, misses, ambiguous cases, abstentions
+     and cases without ground truth. Track runtime and peak memory on large
+     Rust imports. Review errors only after recording the first results.
+     Turn inspected failures into regression tests and reserve a new holdout.
+
+One immediate improvement is to enforce expected results in the external
+cabling benchmark. At this revision score_labs in tests/public_corpus.rs prints
+the actual totals but only asserts that at least one pair matched. A green test
+can hide a major decline. Compare the exact expected pair sets and record an
+explicit review whenever a baseline changes.
+
+
+2. HOW I CHOSE THE IMPLEMENTATION
+================================
+
+I started with an offline Python reference implementation in topology_mapper/
+and a generator and benchmark in validation/. The prototype separated text
+adapters from graph rules and compared reconstructed relationships with known
+networks. I retained it for historical comparison. The Rust library is the
+integration target. Python performance numbers and the prototype's source
+manifest format do not describe the Rust library.
+
+I examined existing projects for three different purposes.
+
+  * Batfish and Pybatfish informed the snapshot approach. I implemented a
+    reader for Batfish Layer-1 JSON and used lab-validation as a source of
+    independent annotations. No Batfish server or Python client runs in the
+    product. OpenConfig informed the named-port LLDP reader.
+  * I considered TextFSM, NTC Templates, TTP, CiscoConfParse2 and hier-config
+    for parsing. The evaluated hierarchical preprocessor relied on indentation
+    and lost original locations. I kept source-aware syntax handling for the
+    supported configurations. netlab, Containerlab, Internet Topology Zoo and
+    Config2Spec were research or lab references. NetworkX, Topologix,
+    Cytoscape.js and ELK informed graph or presentation research.
+  * The Rust build uses ipnet for addresses and prefixes, Logos for lexical
+    analysis, roxmltree for PAN-OS XML, petgraph for graph algorithms and
+    union-find, and Serde with serde_json for interchange. Cargo.lock pins
+    dependency versions. Vendor readers, evidence reconciliation and the
+    tests live in this repository.
+
+I also reviewed 13 professional drawings from ten publications. I compared
+physical port labels, bundle members, logical subnets, virtual gateways and
+failure views. I used two Packet Pushers drawings and nine configuration
+excerpts to test specific facts. The comparison exposed lost numbered VLAN
+interfaces, unindented commands, HSRP declarations and port-channel members.
+The fixes preserved those facts so the frontend can choose the appropriate
+view. I did not implement or score the frontend's layout.
+
+The research links, vendor references, RFCs and drawing sources are preserved
+in docs/architecture.md, docs/vendor-import.md, docs/wan-analysis.md and
+docs/curated-maps.md. The former includes historical Python behavior. For
+Rust integration use docs/rust-integration.md and the code at the stated SHA.
+
+
+3. FROM CONFIGURATION FILES TO FACTS
+====================================
+
+3.1 Intake and identity
+
+src/main.rs reads a file or recursively collects supported text files from
+a directory. It accepts UTF-8 and removes a leading UTF-8 byte order mark.
+Directory scans filter extensions and skip hidden dot entries and symlinks.
+A single explicitly supplied file bypasses the extension filter. Keep one
+current configuration per device. Binary backups and encrypted archives need
+a readable export first.
+
+The CLI uses the relative path as the source ID. Embedded callers supply a
+stable unique ID in Source::new. A duplicate source ID produces a diagnostic
+and excludes that ambiguous input. Duplicate display hostnames are allowed.
+Changing an ID changes the engine's identity for that source. The optional
+scope can restrict prefix comparisons. The overlap tests need no site labels.
+
+3.2 Detection and extraction
+
+BuiltinAdapters in src/parser.rs examines content. Automatic detection checks
+vendor-specific signatures, SR OS, hierarchical Junos, then display-set Junos
+or IOS-style commands. The explicit hints are Auto, Cli and JunosSet. Similar
+or incomplete exports can be misclassified. Unsupported formats generate a
+diagnostic. The engine treats backup text as data and never executes scripts.
+
+The following lists summarize the implemented subsets and the next gaps.
+
+  Cisco IOS-style routers and switches       src/parser.rs, src/parser/wan.rs
+    Read interface blocks, addresses, VRFs, VLANs, switchports, bundles,
+    numbered HSRP, selected BGP, OSPF, MPLS, GRE and IPsec statements.
+    Extend peer inheritance, address families, trunk edits, ACLs, object
+    groups and platform-specific differences across CLI variants.
+
+  Juniper Junos and ScreenOS                src/parser.rs, src/parser/vendors.rs
+    Convert supported brace hierarchies and set paths to statements. Resolve
+    units, named VLANs, IRB, routing instances and selected bound IPsec VPNs.
+    ScreenOS has a separate reader for interface, zone, management and route
+    fields. Extend Junos groups and policies, ScreenOS HA and policy semantics.
+
+  MikroTik RouterOS                         src/parser/vendors/routeros.rs
+    Join continued .rsc lines, track menus, split quoted key-value arguments
+    and resolve supported renames, bridges, PVIDs, VLANs, VRFs, address rows,
+    routing templates, GRE and IPsec policies. Extend template inheritance,
+    WireGuard peers, bridge forwarding, DHCP evidence and NAT rule handling.
+
+  FortiGate FortiOS                         src/parser/vendors/fortios.rs
+    Track config/edit/next/end nesting. Bind interface and secondary address
+    records to their VDOM and VRF. Resolve selected BGP, static routes and
+    IPsec phase 1 and phase 2 references. Extend address objects, central
+    NAT, policy order, SD-WAN decisions and duplicate names across contexts.
+
+  Palo Alto PAN-OS                          src/parser/vendors/panos.rs
+    Read supported XML elements and set commands into a common path consumer.
+    Resolve logical units, virtual routers, zones, selected routes, BGP, IKE
+    gateways, IPsec bindings and proxy IDs. Reject unsupported multi-device
+    XML and DTDs. Extend Panorama inheritance, address groups and rulebases.
+
+  Huawei VRP                                src/parser/vendors/vrp.rs
+    Track interface context, address masks, Vlanif, VPN instances, Eth-Trunk
+    ranges, selected BGP, OSPF, LDP, GRE and static next-hop withdrawals.
+    Extend command replay, wildcard network statements and route preferences.
+
+  Nokia SR OS                               src/parser/sros.rs
+    Tokenize supported flat and hierarchical MD-CLI, preserve logical
+    interface-to-port bindings and extract VPRN, BGP, OSPF and LDP intent.
+    Extend service, policy and classic CLI coverage.
+
+3.3 How the shared lists work
+
+src/parser/fields.rs contains six compiled, ordered tables. The syntax reader
+first establishes the device and interface block. Each table then maps a
+sequence of command keywords to a shared handler. For example, these six
+interface declarations yield the same canonical dot1q fact with value 42.
+
+    IOS          encapsulation dot1Q 42
+    Junos        vlan-id 42
+    VRP          dot1q termination vid 42
+    PAN-OS       tag 42
+    RouterOS     vlan-id=42
+    FortiOS      set vlanid 42
+
+The readers remove format-specific wrappers before lookup. Table matching
+ignores keyword case and preserves argument spelling. Address handlers accept
+the relevant CIDR, dotted mask or numeric length syntax. Single VLAN IDs must
+be 1 through 4094. An invalid dot1q tag produces a diagnostic and excludes
+the interface from ordinary routed inference. An access VLAN, native VLAN,
+bridge PVID and routed tag have different meanings.
+
+Context still matters. FortiOS "interface" under a VLAN identifies the parent.
+Under phase 1 it identifies the VPN transport. Applying a global word list to
+the entire file would erase that distinction. Nokia and ScreenOS have separate
+syntax paths. Even the six table users have specialized handling for complex
+constructs. The tables cover selected common interface fields.
+
+3.4 Provenance
+
+src/model.rs retains original interface spelling alongside canonical keys.
+Facts and addresses refer to a source and one-based line or other applicable
+location. Imported evidence can use JSON Pointers. Records such as @vpn/,
+@nat/, @route/ and @bridge/ represent logical objects in schema 1.
+
+index_config in src/source_index.rs records half-open UTF-8 byte ranges, field
+locations and best-effort parents. Keep the same decoded text for inspection.
+A referenced line can contain several statements. A location does not prove
+that every field was interpreted. Treat the original backup and exported
+network data as sensitive.
+
+
+4. HOW THE ENGINE DECIDES WHICH RELATIONSHIPS TO DRAW
+=====================================================
+
+src/lib.rs implements reconstruct and reconstruct_with. The latter accepts
+an Adapter and synchronous callback. It groups sources by ID in sorted order,
+emits SourceParsed per unique ID, then InventoryReady. It runs the following
+passes in src/rules.rs, sorts and deduplicates relationships and diagnostics,
+emits Complete and returns Snapshot schema 1.
+
+  1. Physical observations. Import Batfish Layer-1 JSON or call openconfig_lldp
+     for named port IDs. Prefer exact source identity and resolve a hostname
+     only when unique. Preserve conflicts and unknown endpoints. No physical
+     cable is generated from an IP match or interface description.
+
+  2. BGP. Index address owners and configured neighbors. Match reciprocal AS
+     numbers, neighbor addresses, local VRFs, IP families and explicit source
+     bindings. Prefer on-link candidates when there are competing source
+     permutations. Require mutual uniqueness. Retain unresolved or ambiguous
+     peer references. Different local VRF names can still describe a handoff.
+
+  3. Connected interfaces. Exclude unusable ports, loopbacks, tunnel interfaces
+     and host-length prefixes from ordinary subnet pairing. Keep declared LAN
+     and potential local VPN payload interfaces attached to their own device.
+     Group other eligible addresses by scope, VRF, encapsulation and network.
+     Two distinct endpoints on IPv4 /30 or /31 or IPv6 /127 can be a routed
+     candidate. A wider two-member subnet needs supporting evidence such as
+     reciprocal on-link BGP, or reciprocal static next hops with unique
+     ownership and a qualifying host route to the peer. Duplicated addresses
+     or excess point-to-point members produce ambiguity. A unique-looking
+     /30 across unrelated sites can still be a false candidate when evidence
+     is missing. This heuristic alone cannot establish a physical cable.
+
+  4. Supplied wires. Check compatible ports and children, tag and connected
+     prefix. A supported pair becomes an inferred routed relationship. Check
+     explicit access configuration for L2 continuity. For unnumbered OSPFv2,
+     require a wire and compatible point-to-point configuration. Matching
+     OSPF, MPLS or IPv4 LDP settings can support separate protocol candidates.
+
+  5. Tunnel and service passes. Resolve tunnel sources and peers as described
+     below. Preserve routing-instance import and export direction using
+     route-target endpoints. Represent reciprocal static VXLAN candidates
+     separately from ordinary physical LAN membership.
+
+Each relationship carries kind, endpoints, direction, status, rule, evidence
+and attributes. Observed means supplied evidence, which may be a manually
+authored manifest. Configured means a local declaration or dependency.
+Inferred combines configuration with supporting observations. Candidate
+means a possible relationship. Ambiguous retains competing explanations.
+Unresolved means that evidence is missing.
+
+The optional components function filters by kind and status and uses petgraph
+to return sorted weakly connected groups. Its undirected projection cannot
+answer whether a packet is permitted in a particular direction.
+
+
+5. HOW OVERLAPPING LANS, TUNNELS AND NAT ARE RECONSTRUCTED
+=========================================================
+
+5.1 Establish the local domain
+
+An attachment's scope includes the source ID and canonical interface key.
+The prefix endpoint also carries VRF, encapsulation and prefix. In src/wan.rs,
+analyze_wan uses petgraph union-find for supported same-device VLAN membership
+and inferred access continuity across supplied wires. It groups by component
+and prefix, chooses a deterministic representative and retains references.
+It excludes candidate transport-only attachments from payload LANs.
+
+A matching VLAN, VRF name, hostname or address on another device cannot join
+two LANs by itself. Static VXLAN needs unique VTEP ownership, matching VNI and
+reciprocal configured flood peers. It remains a possible extension. The
+current engine cannot follow arbitrary trunk chains or infer EVPN state.
+
+5.2 Resolve a tunnel without guessing a remote gateway
+
+  a. Resolve the declared source IP or interface on the same device in its
+     transport routing context. Check source binding, enabled state and IP
+     family. A unique result yields a directed TunnelSource edge and source_ip.
+     This can succeed even if the remote peer is dynamic. With no known peer
+     family, require uniqueness across families except for the IPv4 multipoint
+     GRE rule. Do not assign every secondary address to the tunnel.
+
+  b. For a fixed destination, index reciprocal source/destination combinations.
+     Check compatible protocol, key and GRE protection presence. For IPsec an
+     eligible static alias can also identify a visible endpoint. When duplicate
+     transport addresses allow several peers, compatible direct wire evidence
+     can narrow the choices.
+
+  c. Accept only mutually unique eligible pairs. In each round add resolved
+     pairs to the set of available carriers. A nested pair whose two sources
+     are tunnels requires the corresponding outer pair first. Repeat until
+     no additional pair qualifies. Keep unmatched destinations as references.
+     A cycle without grounded evidence cannot establish its own carrier.
+
+  d. For multipoint GRE use the configured NHRP next-hop server and explicit
+     overlay-to-underlay mapping to identify a unique compatible hub. Do not
+     invent spoke-to-spoke links or runtime registrations.
+
+5.3 Associate payload LANs and evaluate limited viability
+
+The IOS-style reader handles selected "ip nat inside source static" IPv4
+address pairs with optional VRF. It records the original and translated
+addresses, device, context and evidence. For a LAN association the original
+must belong to the local prefix in the applicable context and the translation
+must fall inside a local selector. The check is LAN-level evidence.
+
+For simple IOS crypto ACLs the reader recognizes permit ip with supported
+any, host and contiguous wildcard forms. Unsupported clauses make the selector
+set incomplete. Other readers resolve selected Junos traffic selectors,
+FortiOS phase 2 subnets, PAN-OS proxy IDs and RouterOS policy declarations.
+
+The WAN report separates three outputs.
+
+  configuration
+    Candidate pair, configured hub mapping, ambiguous or unresolved reference.
+
+  modeled_viability
+    Starts unverified. Complete nonempty selector sets with no compatible
+    reverse overlap can produce configuration_conflict. So can a known route
+    set whose longest matches all discard the peer. A supplied connected wire
+    and compatible transport addresses can support an untranslated pair.
+    Supported outer paths can support compatible inner paths. The result
+    underlay_supported says only that a modeled transport basis exists.
+
+  actual_inter_lan_reachability
+    Remains unknown. The model has no proof of a live IKE exchange, session
+    state, a permitted end-to-end flow or its return path.
+
+
+6. ADDRESS ATTRIBUTION AND A WORKED EXAMPLE
+============================================
+
+attribute_addresses(&snapshot) in src/attribution.rs derives a separate
+schema-1 report. It calls analyze_wan, indexes LANs by attachment and prefix,
+and associates each side of each tunnel with its own gateway. It then walks
+every normalized interface address. Identity is the tuple
+
+    (owner.device, owner.interface, routing_instance, ip, prefix_len)
+
+The record retains the declaring reference, own disabled flag, optional LAN
+and zero or more associations. The categories express the evidence behind a
+placement suggestion. They have no numeric weight or implied hop count.
+
+    tunnel_address           Configured on that tunnel interface
+    transport_source         Exact configured local carrier address
+    translated_lan_selector  Static translation connects LAN and selector
+    lan_selector             Selector overlaps the local LAN
+    routing_context          Weak candidate sharing the local routing context
+    shared_lan               Gateway is on a corroborated shared LAN
+
+The first two are configured bindings. The others are candidates or ambiguous
+when several matching LANs on the gateway share the same prefix. Disabled
+interfaces retain ownership. No placement hint creates a graph edge. For old
+snapshots lacking source_ip the report uses the evidence location only when
+it identifies a single address. This matters for compact XML with several
+addresses on one line.
+
+Reproduced from test-networks/overlapping-wan/configs at the stated revision
+
+    Source file    Line  Interface                  Address
+    alpha.rsc        19  inside                     10.10.10.1/24
+    bravo.ios         8  gigabitethernet0/1.10       10.10.10.1/24
+    charlie.conf     12  inside                     10.10.10.1/24
+    delta.xml        15  ethernet1/2.10              10.10.10.1/24
+
+In alpha.rsc, line 18 assigns 192.0.2.10 to "provider handoff". That address
+sources both gre1 and the policy VPN. Line 19 belongs to inside. Its LAN
+matches the policy selector and shares the routing context of gre1. Line 20
+assigns 172.18.1.1/30 to gre1. FortiGate also uses 172.18.1.1 on east, with
+a /32 mask. Those records keep different owners.
+
+    Local end                   Remote end             Protocol
+    alpha.rsc @vpn/ros-22       charlie.conf west      IPsec
+    alpha.rsc gre1              bravo.ios tunnel1      GRE
+    charlie.conf east           delta.xml tunnel.1     IPsec
+
+All three are candidates with unverified transport and unknown reachability.
+The four LANs remain separate. Removing charlie.conf leaves the GRE pair and
+two unresolved remote declarations. The synthetic @vpn key here includes a
+line number. It can change after edits. Recompute bindings on each import.
+
+
+7. HOW I CREATED THE TESTS AND MEASURED RESULTS
+===============================================
+
+7.1 Inputs
+
+For generated cases I specified the intended topology first, rendered vendor
+configurations from it, reconstructed the inputs and compared endpoint sets.
+Cases include duplicate names, overlapping addresses, missing devices, reversed
+source order and nested carriers. Negative checks reject unsupported joins.
+Synthetic cases exercise explicit invariants. The generator and engine can
+share assumptions, so the independent comparisons below matter.
+
+The five test-networks directories contain 29 importable files. Eight are
+authored examples in overlapping-wan and provider-edge. The other 21 come
+from two MIT-licensed projects, with notices preserved next to their cases.
+
+    tylalin/mt-ospf
+    82e0544083fdd90e098c97459e3b50a5b8fc4557
+    16 RouterOS exports in routeros-ospf
+
+    jesustovaarr/huawei-ensp-networking-labs
+    5fa1eac98bdbbf1cd5c6c3cc053e558b8d103e5b
+    3 router files from lab 04 and 2 switch files from lab 02
+
+Each case has a ground-truth.json for scoring. Import only its configs folder.
+The MikroTik lab's eth1 maps to ether2 in that export. The evaluator accounts
+for this case-specific offset in the expected labels. Production code never
+applies that assumption globally.
+
+7.2 Scoring
+
+For the configuration-only cabling proxy, tests/public_corpus.rs reads pinned
+Git objects, passes only configurations to reconstruct and keeps Layer-1 JSON
+for scoring. Project routed candidates to physical ports using explicit port
+bindings where present. Otherwise exclude known logical-only interfaces,
+strip numeric subinterface suffixes and normalize aliases. Sort endpoints
+within each cable and deduplicate pairs. The evaluator uses hostnames for
+these lab labels, so duplicated hostnames require a separate identity test.
+
+    Matches       intersection of prediction and truth sets
+    Extras        predictions absent from the reference set
+    Misses        reference pairs absent from the predictions
+    Precision     matches / (matches + extras)
+    Recall        matches / (matches + misses)
+
+This proxy measures agreement with documented cables. The engine emits no
+observed wire solely because a routed candidate matches the reference.
+Unlabeled infrastructure and incorrect reference labels can affect scores.
+
+7.3 Results at 5cace40
+
+I reran 45 Rust tests including the eight optional external checks. All passed.
+The ordinary portable suite ran 37 and skipped those eight. Older reports that
+list 30 standard tests predate the attribution and field-table changes.
+
+    External comparison                 Matched     Extras    Misses
+    12 inspected Batfish labs             52/55        0         3
+    6 additional Batfish labs             11/11        0         0
+    Nokia provider backbone                8/8         0         0
+    FortiGate and IOS XE routed pairs      2/2         0         0
+    PAN-OS BGP peer pairs                  4/4         0         0
+
+The first row has 100% precision and 94.5% recall on that inspected split.
+The original audit had 44 matches and one unmatched prediction. I separated
+evaluation errors from inference errors. E1 versus Ethernet1 was a label
+issue. Cross-VRF BGP, preference for on-link source pairs and SR OS logical
+port binding required engine work. The three remaining misses are
+
+    cumulusfrr_ospf_unnumbered       r1 swp1           r2 swp1
+    frr_ospf_max_metric_stub_links   abr1 ethernet3     r1 ethernet3
+    nxos_ospf_max_metric_router_lsa  abr1 ethernet1/3   r1 ethernet3
+
+The first lacks a numbered endpoint match. The other two are wider stub
+subnets without reciprocal protocol evidence. Guessing direct cables would
+risk false joins. In a separate assisted test a supplied wire enabled the
+unnumbered OSPF candidate, checked against saved Full neighbor state. Saved
+SR OS Established captures also corroborated a configured BGP endpoint pair.
+The external Juniper example checked one intended IPsec pair against a
+published diagram. None of these checks measured general VPN packet delivery.
+
+Other checks, reported separately to preserve their different denominators
+
+  * RouterOS matched 7/7 point-to-point router links. With all documented
+    cables included it matched 7/16, or 43.75% recall. Three switched and six
+    DHCP-facing cables lacked sufficient pairing evidence.
+  * Huawei matched 3/3 routed pairs and 6/6 local Eth-Trunk member declarations.
+    Local membership does not identify the far end of each physical cable.
+  * The drawing comparison matched 15 SVI tuples, 12 HSRP declarations and
+    8 bundle memberships. The 35 selected facts say nothing about layout.
+  * Mixed-vendor rings of 8, 19 and 48 devices checked 75 routed candidates.
+    A three-POP case checked six handoffs. A four-site mesh checked six
+    pairs at three encapsulation levels, 18 pairs and 36 local sources.
+    Omitting one site left nine candidate pairs among the three remaining.
+  * The five bundled cases yielded 12, 8, 32, 0 and 9 address records for
+    overlapping-wan, provider-edge, routeros-ospf, vrp-bundles and vrp-routing.
+    All 61 matched the normalized inventory. That is an internal consistency
+    check. An address missed by the parser could be absent from both sides.
+
+Do not average these scores into one ISP-wide accuracy claim.
+
+
+8. HOW TO REPRODUCE THE WORK ON WINDOWS
+=========================================
+
+8.1 Portable release
+
+When preparing the repository I used the upstream Rust 1.92.0 minimal GNU
+distribution verified by rustup, kept the compiler and linker notices, and
+packaged the toolchain as a tar.gz archive split into consecutive Git files.
+The part order and digests are in vendor/toolchain/manifest.json. Dependency
+sources, transitive crates, checksums and crate notices live under
+vendor/crates. See vendor/toolchain/README.md for upstream release sources.
+These preparation steps are separate from building a copied repository.
+
+Use the complete repository on x64 Windows with Windows PowerShell and the
+system tar.exe. Keep .cargo, Cargo.lock, vendor/crates and every archive part
+under vendor/toolchain. Run from the repository root. No installed Rust,
+Python, Git, server or Internet connection is needed for this section.
+
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Build.ps1 -Test
+
+The build verifies each numbered archive part and the combined SHA-256
+against vendor/toolchain/manifest.json. It extracts the Rust 1.92.0
+x86_64-pc-windows-gnu compiler, Cargo, standard library and linker into a
+temporary directory. It sets an isolated Cargo home and target directory,
+clears inherited wrapper and linker settings, restricts PATH and enables
+offline mode. .cargo/config.toml redirects crates.io to vendor/crates.
+Cargo runs frozen release tests and builds with the locked dependencies.
+Build.ps1 copies the executable, launcher and notices into dist\TopologyMapper.
+Copy the whole output directory when moving the portable binary. Application
+source stays uncompiled in Git. The build tools themselves are bundled binaries.
+
+Run these lines in the same PowerShell window. Each report is a separate CLI
+invocation. The default output is JSON. An optional -o path must be new.
+
+    $case = '.\test-networks\overlapping-wan\configs'
+    $app = '.\dist\TopologyMapper\topology-mapper.exe'
+    $snapshot = & $app $case | ConvertFrom-Json
+    $wan = & $app $case --wan-analysis | ConvertFrom-Json
+    $owners = & $app $case --address-attribution | ConvertFrom-Json
+    $index = & $app $case --source-index | ConvertFrom-Json
+    $owners.addresses | Where-Object ip -eq '10.10.10.1' | ForEach-Object { $_.owner }
+    $wan.tunnels | Select-Object protocol,configuration,modeled_viability,actual_inter_lan_reachability
+
+For the positive wire case, run both commands and compare the LAN membership.
+
+    $p = '.\test-networks\provider-edge'
+    & $app "$p\configs" --wan-analysis
+    & $app "$p\configs" --batfish-layer1 "$p\layer1.json" --wan-analysis
+
+The three local payload attachments should form three domains without the
+wire and two with it. The Junos attachment stays independent.
+
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\tools\Test-Portable.ps1
+
+This optional check builds and launches from a relocated directory. The
+hosted workflow .github/workflows/windows-offline.yml uses a fresh Windows
+runner, checks out the repository, then runs the script with -BlockNetwork.
+Default outbound traffic is blocked during build, tests and launch. The CI
+runner retains HTTPS for job control. The script checks a relocated two-device
+reconstruction and packaged notices, then restores firewall settings. The
+ordinary local build needs no firewall modifications or administrator rights.
+
+Verified engine run
+https://github.com/Degrading1919/topology-mapper/actions/runs/52311643234
+
+8.2 External evaluation, optional
+
+These additional research tests require Git, a Rust development shell and
+separately staged local data. They are independent of the portable build.
+The following names describe the local folders used in this evaluation.
+On another machine, set the variables to the corresponding local paths.
+
+    TOPOLOGY_LAB_REPO     https://github.com/batfish/lab-validation
+                          2c2f43024f643cf8ec4ffd661baf21c319272afd
+    TOPOLOGY_NOKIA_REPO   https://github.com/nokia/sros-docs-lab
+                          bd0ef5b6ed3965fe239d6b9b253bdd43688a3062
+    TOPOLOGY_IPSEC_REPO   https://github.com/Mountfestus/secure-enterprise-mpls-ipsec
+                          8fc52bbbb494fe6f50a5bff29540f3a4ecec14d7
+
+The object stores must contain those commits and their files. Tests read Git
+objects directly, avoiding incompatible Windows checkout names. The fourth
+input is a directory of the nine original case-study excerpts named asw1.txt,
+asw2.txt, asw3.txt, csw1.txt, csw2.txt, fw1.txt, fw2.txt, outsw1.txt and
+outsw2.txt. See the article and links in docs/curated-maps.md.
+
+https://packetpushers.net/blog/how-to-draw-clear-l3-logical-network-diagrams/
+
+    $env:TOPOLOGY_LAB_REPO = (Resolve-Path build/map-study-lab).Path
+    $env:TOPOLOGY_NOKIA_REPO = (Resolve-Path build/map-study-nokia).Path
+    $env:TOPOLOGY_IPSEC_REPO = (Resolve-Path build/map-study-vpn).Path
+    $env:TOPOLOGY_MAP_CASE = (Resolve-Path build/tmp/pdfs/pp).Path
+    cargo test --frozen -- --include-ignored --nocapture --test-threads=1
+
+Review the printed pair differences and totals alongside the exit code.
+The generated and checked-in tests live in tests/reconstruction.rs, wan.rs,
+overlapping_vpn.rs, licensed_networks.rs, vendor_import.rs, interface_fields.rs
+and curated_maps.rs. External checks also use public_corpus.rs and
+vendor_corpus.rs. The repository includes neither the optional Git object
+stores nor the third-party case-study excerpts.
+
+
+9. IMPLEMENTATION TRAIL AND FRONTEND HANDOVER
+==============================================
+
+Use git show <commit> --stat for the files changed at each milestone and
+git show <commit> -- <path> for a specific change.
+
+    426fefe   Rust reconstruction, Python reference, offline Windows build
+    f1ebd7f   Initial Rust corpus measurements and toolchain notices
+    6b57b1d   Test default PowerShell build path
+    475ebae   Validate firewall policy and portable relocation
+    f9062c5   WAN rules, provider coverage and SR OS parsing
+    5ebba6c   Operational cross-checks and additional public split
+    4f84c1b   Reuse release artifacts during build and tests
+    d764815   Overlap isolation, VPN reasoning and separate WAN report
+    29901b4   Clear inherited linker settings across PowerShell versions
+    7a8d3d4   Preserve CI control traffic during the offline build
+    fdc572d   Historical handover
+    555aaec   Drawing comparison and switch and gateway facts
+    ad8100e   Additional vendor readers, source index and importable networks
+    5cace40   Shared field rules, local source resolution and attribution
+
+For Opus's frontend, link topology-mapper-engine as a Rust path dependency.
+Use the workspace's vendored Cargo configuration. Run the synchronous library
+on a worker, pass owned results through the application's event handling and
+retain original sources for evidence inspection. The minimal call sequence is
+
+    let snapshot = topology_mapper_engine::reconstruct(&sources, &observations);
+    let wan = topology_mapper_engine::analyze_wan(&snapshot);
+    let origins = topology_mapper_engine::attribute_addresses(&snapshot);
+
+The two analyses are optional. Attribution currently runs WAN analysis
+internally, so cache results per snapshot instead of recomputing per frame.
+Use reconstruct_with for progress callbacks or another adapter. Keep any
+manual grouping, layout and corrections separate from reconstructed evidence.
+No HTTP, IPC server, external database or runtime AI is required.
+
+The next release should document which facts changed, which new cases were
+independently labeled, which conflicting or missing evidence remains, and
+which measured errors improved or worsened. Until those results exist, the
+defensible deliverable is an evidence-backed reconstruction with explicit
+unknowns for each unsupported conclusion.
