@@ -1,5 +1,6 @@
 //! In-process network reconstruction. Import adapters and presentation remain
 //! separate from the deterministic evidence rules.
+mod attribution;
 mod lldp;
 mod model;
 mod parser;
@@ -7,6 +8,7 @@ mod rules;
 mod source_index;
 mod wan;
 
+pub use attribution::*;
 pub use lldp::openconfig_lldp;
 pub use model::*;
 pub use parser::BuiltinAdapters;

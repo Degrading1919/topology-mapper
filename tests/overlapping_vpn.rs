@@ -100,6 +100,29 @@ fn full_mesh_keeps_identical_lans_and_three_nested_address_realms_separate() {
     let graph = reconstruct(&sources, &[]);
     let analysis = analyze_wan(&graph);
     same_lan_partition(&analysis, &labels);
+    let report = attribute_addresses(&graph);
+    let mut roles = BTreeSet::new();
+    for addr in &report.addresses {
+        for role in &addr.affinities {
+            let (gateway, port) = interface_end(&role.gateway);
+            assert_eq!(gateway, addr.owner.device);
+            if role.basis == AffinityBasis::TransportSource {
+                let n = port
+                    .strip_prefix("tunnel")
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap();
+                let expected = if n % 10 == 0 {
+                    "loopback0".to_string()
+                } else {
+                    format!("tunnel{}", n - 1)
+                };
+                assert_eq!(addr.owner.interface, expected);
+                roles.insert((gateway, port));
+            }
+        }
+    }
+    assert_eq!(roles.len(), 36);
     let observed: BTreeSet<_> = analysis
         .tunnels
         .iter()
@@ -231,6 +254,24 @@ fn policy_based_ipsec_checks_reverse_selectors_and_observed_underlay_separately(
     ];
     let wire = cable("left", "Ethernet1", "right", "Ethernet1");
     let snapshot = reconstruct(&configs, std::slice::from_ref(&wire));
+    let report = attribute_addresses(&snapshot);
+    let translated = report
+        .addresses
+        .iter()
+        .filter(|a| {
+            a.affinities.iter().any(|h| {
+                h.basis == AffinityBasis::TranslatedLanSelector
+                    && interface_end(&h.gateway).0 == a.owner.device
+                    && h.status == Status::Candidate
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(translated.len(), 2);
+    assert!(
+        translated
+            .iter()
+            .all(|a| a.ip.to_string() == "192.168.10.1")
+    );
     let result = analyze_wan(&snapshot);
     same_lan_partition(&result, &["left", "right"]);
     let [vpn] = result.tunnels.as_slice() else {
@@ -315,6 +356,34 @@ fn vxlan_requires_unique_reciprocal_vteps_even_when_vlan_vni_and_prefix_match() 
         &[],
     ));
     assert!(result.layer2_extensions.is_empty());
+}
+
+#[test]
+fn only_wiring_evidence_propagates_affinity_beyond_owner() {
+    let mut switches = ["a", "b", "c"].map(|name| source(name, &format!(
+        "{IOS_LAN}interface Ethernet1\n switchport mode access\n switchport access vlan 10\n!\n"
+    )));
+    switches[0].text.push_str("interface Tunnel1\n vrf forwarding CUSTOMER\n tunnel source Gi2\n tunnel destination 203.0.113.1\n");
+    let report = attribute_addresses(&reconstruct(
+        &switches,
+        &[cable("a", "Ethernet1", "c", "Ethernet1")],
+    ));
+    assert_eq!(report.addresses.len(), 3);
+    let a = &report.addresses[0];
+    let b = &report.addresses[1];
+    let c = &report.addresses[2];
+    assert_eq!(a.lan, c.lan);
+    assert_ne!(b.lan, c.lan);
+    assert!(b.affinities.is_empty());
+    assert_eq!(a.affinities[0].basis, AffinityBasis::RoutingContext);
+    assert_eq!(c.affinities[0].basis, AffinityBasis::SharedLan);
+    assert_eq!(interface_end(&c.affinities[0].gateway), ("a", "tunnel1"));
+    assert!(
+        c.affinities[0]
+            .references
+            .iter()
+            .any(|r| r.source == "independent cable record")
+    );
 }
 
 #[test]

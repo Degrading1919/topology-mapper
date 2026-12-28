@@ -133,17 +133,8 @@ pub(super) fn parse(src: &Source, dev: &mut Device, d: &mut Vec<Diagnostic>) {
                 let p = interface(dev, name, r);
                 p.disabled = row.off();
                 attribute(p, "interface_kind", &row.menu["interface ".len()..], r);
-                for (k, attr) in [
-                    ("default-name", "factory_name"),
-                    ("interface", "parent"),
-                    ("vlan-id", "dot1q"),
-                    ("slaves", "bond_members"),
-                    ("vlan-filtering", "vlan_filtering"),
-                    ("mtu", "mtu"),
-                ] {
-                    if !g(k).is_empty() {
-                        attribute(p, attr, g(k), r)
-                    }
+                for (k, value) in &row.fields {
+                    fields::apply(fields::ROUTEROS, p, &[k, value], r, d);
                 }
                 if row.menu == "interface gre" {
                     attribute(p, "tunnel_mode", "gre ip", r);

@@ -5,6 +5,7 @@ use std::{
     net::{IpAddr, Ipv4Addr},
     path::Path,
 };
+mod fields;
 mod sros;
 mod vendors;
 mod wan;
@@ -250,6 +251,8 @@ fn flat_interface_command(words: &[&str]) -> bool {
     matches!(
         words,
         ["ip" | "ipv4" | "ipv6", "address", ..]
+            | ["mtu", _]
+            | ["encapsulation", "dot1q" | "dot1Q", ..]
             | [
                 "switchport" | "channel-group" | "standby" | "description" | "shutdown",
                 ..
@@ -373,22 +376,15 @@ fn parse_cli(source: &Source, device: &mut Device, diagnostics: &mut Vec<Diagnos
         }
         if let Some(name) = port_name.as_deref() {
             let port = interface(device, name, &reference);
+            if fields::apply(fields::IOS, port, &words, &reference, diagnostics) {
+                continue;
+            }
             match words.as_slice() {
-                ["ip" | "ipv4" | "ipv6", "address", value, rest @ ..] => {
-                    address(port, value, rest.first().copied(), &reference, diagnostics)
-                }
                 ["no", family @ ("ip" | "ipv4" | "ipv6"), "address"] => port
                     .addresses
                     .retain(|a| a.ip.is_ipv6() != (*family == "ipv6")),
                 ["shutdown"] => port.disabled = true,
                 ["no", "shutdown"] => port.disabled = false,
-                ["vrf", "member" | "forwarding", name]
-                | ["ip", "vrf", "forwarding", name]
-                | ["vrf", name] => {
-                    port.vrf = (*name).into();
-                    attribute(port, "vrf", name, &reference);
-                }
-                ["encapsulation", "dot1q", tag, ..] => attribute(port, "dot1q", tag, &reference),
                 ["tunnel", "mode", mode @ ("gre" | "ipsec"), transport, ..] => attribute(
                     port,
                     "tunnel_mode",
@@ -404,15 +400,6 @@ fn parse_cli(source: &Source, device: &mut Device, diagnostics: &mut Vec<Diagnos
                 ["tunnel", "protection", "ipsec", "profile", name, ..] => {
                     attribute(port, "ipsec", "configured", &reference);
                     attribute(port, "tunnel_ipsec_profile", name, &reference)
-                }
-                ["switchport", "mode", mode] => {
-                    attribute(port, "switchport_mode", mode, &reference)
-                }
-                ["switchport", "access", "vlan", vlan] => {
-                    attribute(port, "access_vlan", vlan, &reference)
-                }
-                ["switchport", "trunk", "native", "vlan", id] => {
-                    attribute(port, "native_vlan", id, &reference)
                 }
                 ["switchport", "trunk", "allowed", "vlan", values @ ..] if !values.is_empty() => {
                     attribute(
@@ -665,18 +652,11 @@ fn parse_junos(
                 } else {
                     tail
                 };
+                if fields::apply(fields::JUNOS, port, statements, &reference, diagnostics) {
+                    continue;
+                }
                 match statements {
                     ["disable"] => port.disabled = true,
-                    ["family", "inet" | "inet6", "address", prefix, ..] => {
-                        address(port, prefix, None, &reference, diagnostics)
-                    }
-                    ["vlan-id", tag] => attribute(port, "dot1q", tag, &reference),
-                    [
-                        "family",
-                        "ethernet-switching",
-                        "interface-mode" | "port-mode",
-                        mode,
-                    ] => attribute(port, "switchport_mode", mode, &reference),
                     [
                         "family",
                         "ethernet-switching",

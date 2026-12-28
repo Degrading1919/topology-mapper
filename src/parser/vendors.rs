@@ -1,6 +1,6 @@
 //! Text backups are data, never scripts. Share the schema-1 fact builders
 //! with the IOS and Junos paths. Keep platform-specific syntax local.
-use super::{address, asn, attribute, device, finish, interface, route_target};
+use super::{address, asn, attribute, device, fields, finish, interface, route_target};
 use crate::model::*;
 use ipnet::IpNet;
 use std::{

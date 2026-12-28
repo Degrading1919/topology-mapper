@@ -188,6 +188,7 @@ impl<'a> Rules<'a> {
             .or_else(|| property(port, "parent"))
             .or_else(|| key.1.rsplit_once('.').map(|parts| parts.0));
         !port.disabled
+            && !port.attributes.contains_key("invalid_dot1q")
             && !parent
                 .and_then(|name| self.devices[key.0].interfaces.get(&interface_key(name)))
                 .is_some_and(|base| base.disabled)
@@ -963,15 +964,38 @@ impl<'a> Rules<'a> {
                     .filter(|(name, _)| name.starts_with("tunnel_"))
                     .map(|(_, fact)| fact.reference.clone())
                     .collect();
-                let Some(destination) = property(interface, "tunnel_destination")
-                    .and_then(|s| s.parse::<IpAddr>().ok())
-                else {
+                let destination = property(interface, "tunnel_destination")
+                    .and_then(|s| s.parse::<IpAddr>().ok());
+                // The configured local binding is useful even for a dynamic
+                // peer. Without a known address family require uniqueness
+                // across both families.
+                let family = destination.map(|ip| ip.is_ipv4()).or_else(|| {
+                    (property(interface, "tunnel_mode") == Some("gre multipoint")).then_some(true)
+                });
+                let local = self.tunnel_sources(key, family);
+                if let Some((&(transport, local_ip), address)) =
+                    local.first_key_value().filter(|_| local.len() == 1)
+                {
+                    refs.push(address.reference.clone());
+                    let mut source_edge = directed(
+                        RelationshipKind::TunnelSource,
+                        endpoint(key),
+                        endpoint(transport),
+                        Status::Configured,
+                        "resolved_local_source",
+                        refs.clone(),
+                    );
+                    source_edge
+                        .attributes
+                        .insert("source_ip".into(), local_ip.to_string());
+                    output.push(source_edge);
+                }
+                let Some(destination) = destination else {
                     diagnostics.push(Diagnostic::new("unresolved_tunnel_peer",
                         "Tunnel remote endpoint is dynamic, non-IP, or absent in the supplied configuration.", refs));
                     continue;
                 };
                 let vrf = property(interface, "tunnel_vrf").unwrap_or("");
-                let local = self.tunnel_sources(key, destination.is_ipv4());
                 if local.len() != 1 {
                     output.push(self.tunnel_reference(
                         key,
@@ -982,16 +1006,7 @@ impl<'a> Rules<'a> {
                     ));
                     continue;
                 }
-                let ((transport, local_ip), address) = local.into_iter().next().unwrap();
-                refs.push(address.reference.clone());
-                output.push(directed(
-                    RelationshipKind::TunnelSource,
-                    endpoint(key),
-                    endpoint(transport),
-                    Status::Configured,
-                    "resolved_local_source",
-                    refs.clone(),
-                ));
+                let ((transport, local_ip), _) = local.into_iter().next().unwrap();
                 let mut locals = BTreeMap::from([(local_ip, Vec::new())]);
                 if tunnel_protocol(interface) == "ipsec" {
                     for (nat_vrf, original, translated, reference) in &aliases {
@@ -1141,7 +1156,11 @@ impl<'a> Rules<'a> {
         self.multipoint_tunnels(output);
     }
 
-    fn tunnel_sources(&self, key: Key<'a>, ipv4: bool) -> BTreeMap<(Key<'a>, IpAddr), &'a Address> {
+    fn tunnel_sources(
+        &self,
+        key: Key<'a>,
+        ipv4: Option<bool>,
+    ) -> BTreeMap<(Key<'a>, IpAddr), &'a Address> {
         let interface = self.port(key);
         let vrf = property(interface, "tunnel_vrf").unwrap_or("");
         let source = property(interface, "tunnel_source");
@@ -1167,7 +1186,7 @@ impl<'a> Rules<'a> {
             }
             for address in &port.addresses {
                 let ip = address.ip;
-                if ip.is_ipv4() == ipv4
+                if ipv4.is_none_or(|v4| ip.is_ipv4() == v4)
                     && usable(ip)
                     && source_address.is_none_or(|explicit| explicit == ip)
                 {
@@ -1179,7 +1198,7 @@ impl<'a> Rules<'a> {
     }
 
     fn multipoint_tunnels(&self, output: &mut Vec<Relationship>) {
-        let mut endpoints = BTreeMap::<(IpAddr, IpAddr), Vec<(Key<'_>, Key<'_>, &Address)>>::new();
+        let mut endpoints = BTreeMap::<(IpAddr, IpAddr), Vec<(Key<'_>, &Address)>>::new();
         let mut spokes = Vec::new();
         for (id, device) in self.devices {
             for (name, port) in &device.interfaces {
@@ -1187,8 +1206,8 @@ impl<'a> Rules<'a> {
                 if !self.enabled(key) || property(port, "tunnel_mode") != Some("gre multipoint") {
                     continue;
                 }
-                let local = self.tunnel_sources(key, true);
-                let Some((&(underlay_port, underlay_ip), &address)) =
+                let local = self.tunnel_sources(key, Some(true));
+                let Some((&(_, underlay_ip), &address)) =
                     local.first_key_value().filter(|_| local.len() == 1)
                 else {
                     continue;
@@ -1201,12 +1220,12 @@ impl<'a> Rules<'a> {
                     endpoints
                         .entry((overlay.ip, underlay_ip))
                         .or_default()
-                        .push((key, underlay_port, address));
+                        .push((key, address));
                 }
-                spokes.push((key, underlay_port, address));
+                spokes.push((key, address));
             }
         }
-        for (spoke, spoke_source, spoke_address) in spokes {
+        for (spoke, spoke_address) in spokes {
             let port = self.port(spoke);
             for (name, nhs) in &port.attributes {
                 let Some(overlay) = name.strip_prefix("nhrp_nhs:") else {
@@ -1220,7 +1239,7 @@ impl<'a> Rules<'a> {
                 else {
                     continue;
                 };
-                let Some([(hub, hub_source, hub_address)]) =
+                let Some([(hub, hub_address)]) =
                     endpoints.get(&(overlay, underlay)).map(Vec::as_slice)
                 else {
                     continue;
@@ -1262,19 +1281,6 @@ impl<'a> Rules<'a> {
                     serde_json::to_string(&endpoint(spoke)).expect("serializable endpoint"),
                 );
                 output.push(relationship);
-                for (end, transport, address) in [
-                    (spoke, spoke_source, spoke_address),
-                    (*hub, *hub_source, *hub_address),
-                ] {
-                    output.push(directed(
-                        RelationshipKind::TunnelSource,
-                        endpoint(end),
-                        endpoint(transport),
-                        Status::Configured,
-                        "resolved_local_source",
-                        [address.reference.clone()],
-                    ));
-                }
             }
         }
     }

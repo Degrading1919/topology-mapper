@@ -35,6 +35,7 @@ pub(super) fn parse(src: &Source, dev: &mut Device, d: &mut Vec<Diagnostic>) {
                 ["ip" | "ipv6", "address" | "binding", ..]
                     | [
                         "port"
+                            | "mtu"
                             | "trunkport"
                             | "eth-trunk"
                             | "shutdown"
@@ -147,24 +148,14 @@ pub(super) fn parse(src: &Source, dev: &mut Device, d: &mut Vec<Diagnostic>) {
             }
             _ if port.is_some() => {
                 let p = interface(dev, port.as_deref().unwrap(), &r);
+                if fields::apply(fields::VRP, p, w, &r, d) {
+                    continue;
+                }
                 match w {
-                    ["ip" | "ipv6", "address", ip, mask @ ..] => {
-                        if let Some(len) = mask.first().filter(|len| len.parse::<u8>().is_ok()) {
-                            address(p, &format!("{ip}/{len}"), None, &r, d)
-                        } else {
-                            address(p, ip, mask.first().copied(), &r, d)
-                        }
-                    }
                     ["shutdown"] => p.disabled = true,
                     ["undo", "shutdown"] => p.disabled = false,
-                    ["ip", "binding", "vpn-instance", v] => context(p, v, &r),
-                    ["port", "link-type", m] => attribute(p, "switchport_mode", m, &r),
-                    ["port", "default", "vlan", v] => attribute(p, "access_vlan", v, &r),
                     ["port", "trunk", "allow-pass", "vlan", vs @ ..] => {
                         attribute(p, &format!("trunk_allowed:{}", i + 1), &vs.join(" "), &r)
-                    }
-                    ["dot1q", "termination", "vid", v] | ["vlan-type", "dot1q", v] => {
-                        attribute(p, "dot1q", v, &r)
                     }
                     ["eth-trunk", n] => attribute(p, "eth_trunk", n, &r),
                     [

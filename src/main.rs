@@ -4,9 +4,11 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
 };
-use topology_mapper_engine::{Source, analyze_wan, batfish_layer1, index_config, reconstruct};
+use topology_mapper_engine::{
+    Source, analyze_wan, attribute_addresses, batfish_layer1, index_config, reconstruct,
+};
 
-const USAGE: &str = "Usage: topology-mapper <CONFIG-FILE-OR-DIRECTORY> [--batfish-layer1 FILE] [--wan-analysis | --source-index] [-o FILE]";
+const USAGE: &str = "Usage: topology-mapper <CONFIG-FILE-OR-DIRECTORY> [--batfish-layer1 FILE] [--wan-analysis | --source-index | --address-attribution] [-o FILE]";
 
 fn collect(path: &Path, base: &Path, sources: &mut Vec<Source>) -> io::Result<()> {
     if path.is_dir() {
@@ -76,15 +78,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     let mut output = None;
     let mut layer1 = None;
-    let mut wan = false;
-    let mut index = false;
+    let mut report = None;
     while let Some(flag) = args.next() {
-        if flag == "--source-index" && !wan && !index {
-            index = true;
-            continue;
-        }
-        if flag == "--wan-analysis" && !wan && !index {
-            wan = true;
+        if let Some(mode @ ("--wan-analysis" | "--source-index" | "--address-attribution")) =
+            flag.to_str()
+        {
+            if report.replace(mode.to_owned()).is_some() {
+                return Err(USAGE.into());
+            }
             continue;
         }
         let value = PathBuf::from(args.next().ok_or(USAGE)?);
@@ -122,14 +123,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     } else {
         Box::new(io::stdout().lock())
     };
-    if index {
+    if report.as_deref() == Some("--source-index") {
         sources.sort_by(|a, b| a.name.cmp(&b.name));
         let report = sources
             .iter()
             .map(|s| index_config(s, &snapshot))
             .collect::<Vec<_>>();
         serde_json::to_writer_pretty(&mut writer, &report)?;
-    } else if wan {
+    } else if report.as_deref() == Some("--address-attribution") {
+        serde_json::to_writer_pretty(&mut writer, &attribute_addresses(&snapshot))?;
+    } else if report.as_deref() == Some("--wan-analysis") {
         serde_json::to_writer_pretty(&mut writer, &analyze_wan(&snapshot))?;
     } else {
         serde_json::to_writer_pretty(&mut writer, &snapshot)?;

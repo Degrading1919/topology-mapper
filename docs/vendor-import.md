@@ -17,6 +17,14 @@ This is a subset of vendor syntax. The source index provides locations for addit
 | Huawei VRP CLI | Hostname, spaced port IDs, interface state, IPv4/IPv6, Vlanif, access/trunk attributes, single and bounded Eth-Trunk ranges, VPN instances, route targets, numbered BGP, interface OSPF, LDP intent, GRE, selected static routes and exact next-hop withdrawals | No complete CLI replay, negotiated LACP state, general wildcard OSPF network expansion, policy or preference simulation. |
 | Nokia SR OS MD-CLI | Existing logical-to-physical bindings, VPRN, BGP, OSPF and selected LDP facts | See [integration contract](rust-integration.md). Classic CLI is a separate dialect. |
 
+### Shared field rules
+
+[Interface field tables](../src/parser/fields.rs) map token paths to canonical fields for IOS-style CLI, Junos, Huawei VRP, PAN-OS, RouterOS and FortiOS. Adapters establish scope and pass only interface statements to these tables. For instance, FortiOS `interface` under a VLAN identifies the parent. The same keyword under phase 1 identifies the VPN transport. A global alias would conflate them.
+
+To add a mapping, identify the smallest applicable block, add the path and value type to its table and test both a positive case and a conflicting scope. Keywords in the tables compare without case, while argument spelling survives. The tables reuse address parsing and VLAN validation. A single VLAN ID must be in 1–4094. Invalid dot1q facts produce a diagnostic and prevent treating the interface as untagged for routed inference. MTU is a declared string, including vendor defaults such as `auto`. It does not establish a working path MTU.
+
+Quoted values, XML structure, menu changes, interface renames, withdrawals and cross-record references still require syntax-specific handling. The tables are compiled into the offline library. [Conformance tests](../tests/interface_fields.rs) cover equivalent VLAN and MTU declarations in all six families. See [address attribution](address-attribution.md) for ownership after normalization.
+
 ### Evidence and source inspection
 
 `reconstruct(&sources, &observations)` still returns schema 1. `analyze_wan(&snapshot)` separates configured tunnel pairs, transport assessment and actual reachability. The new optional `index_config(&source, &snapshot)` returns a versioned `ConfigIndex` with the source ID, optional detected platform and a list of `ConfigRecord` values. It needs the exact original decoded source used by reconstruction. The diagnostic CLI returns an array of these indexes in source ID order with `--source-index`.

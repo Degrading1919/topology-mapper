@@ -71,6 +71,55 @@ fn partition(s: &Snapshot, prefix: &Value) -> Vec<Vec<String>> {
 }
 
 #[test]
+fn overlapping_addresses_have_local_evidence_and_stable_cli_output() {
+    let (mut sources, t) = load("overlapping-wan");
+    let report = attribute_addresses(&reconstruct(&sources, &[]));
+    sources.reverse();
+    assert_eq!(report, attribute_addresses(&reconstruct(&sources, &[])));
+    assert_eq!(report.addresses.len(), 12);
+    let mut lans = BTreeSet::new();
+    let mut owners = vec![];
+    for a in &report.addresses {
+        assert_eq!(a.reference.source, a.owner.device);
+        assert!(!a.affinities.is_empty());
+        for h in &a.affinities {
+            assert!(endpoint(&h.gateway).starts_with(&format!("{}:", a.owner.device)));
+            assert!(!h.references.is_empty());
+        }
+        match a.ip.to_string().as_str() {
+            "10.10.10.1" => {
+                owners.push(format!("{}:{}", a.owner.device, a.owner.interface));
+                lans.insert(a.lan.clone().unwrap());
+                assert!(a.affinities.iter().all(|h| h.status == Status::Candidate));
+            }
+            "172.18.1.1" | "172.18.1.2" => {
+                assert_eq!(a.affinities.len(), 1);
+                assert_eq!(a.affinities[0].basis, AffinityBasis::TunnelAddress);
+            }
+            _ => assert!(
+                a.affinities
+                    .iter()
+                    .all(|h| h.basis == AffinityBasis::TransportSource)
+            ),
+        }
+    }
+    assert_eq!(lans.len(), 4);
+    assert_eq!(json!(owners), t["separate_gateways"]);
+    let out = Command::new(env!("CARGO_BIN_EXE_topology-mapper"))
+        .args([
+            "test-networks/overlapping-wan/configs",
+            "--address-attribution",
+        ])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stdout).unwrap(),
+        json!(report)
+    );
+}
+
+#[test]
 fn multi_vendor_overlapping_wan_from_disk() {
     let (mut sources, t) = load("overlapping-wan");
     let snapshot = reconstruct(&sources, &[]);

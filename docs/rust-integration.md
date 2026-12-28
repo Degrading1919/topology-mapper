@@ -57,10 +57,11 @@ Each explicit numbered primary [HSRP](https://www.cisco.com/c/en/us/td/docs/rout
 | `openconfig_lldp(&source, local_device)` | Named-port observations from an offline OpenConfig LLDP state export. Records without a remote system name and an interface-name port ID are skipped. |
 | `components(snapshot, kind, statuses)` | Sorted connected endpoint groups using petgraph. Directed links count as weak connections. |
 | `analyze_wan(&snapshot)` | Versioned LAN partition, tunnel assessments, static NAT statements, and candidate L2 extensions. The original Snapshot schema and callbacks remain available. |
+| `attribute_addresses(&snapshot)` | [Address attribution](address-attribution.md) with one owner per configured interface address, an optional LAN ID and evidence-backed local tunnel associations. |
 
 `SourceParsed { completed, total }` is emitted once per unique source ID in sorted order, including rejected IDs. `InventoryReady { devices }` follows parsing. `Complete { relationships, diagnostics }` precedes the return of the final snapshot. The current API has no incremental mutations or cancellation.
 
-The diagnostic CLI accepts `topology-mapper <CONFIG-FILE-OR-DIRECTORY> [--batfish-layer1 FILE] [--wan-analysis | --source-index] [-o FILE]`. It reads UTF-8 configurations and outputs JSON to stdout or a new file. Select one optional report or omit both switches for the snapshot. Exit code 0 indicates a completed snapshot, including snapshots with diagnostics. Exit code 2 indicates an argument, file, or evidence decoding error. The frontend does not need to run the executable.
+The diagnostic CLI accepts `topology-mapper <CONFIG-FILE-OR-DIRECTORY> [--batfish-layer1 FILE] [--wan-analysis | --source-index | --address-attribution] [-o FILE]`. It reads UTF-8 configurations and outputs JSON to stdout or a new file. Select one optional report or omit all report switches for the snapshot. Exit code 0 indicates a completed snapshot, including snapshots with diagnostics. Exit code 2 indicates an argument, file, or evidence decoding error. The frontend does not need to run the executable.
 
 ## Offline build contract
 

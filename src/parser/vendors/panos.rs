@@ -53,13 +53,10 @@ impl Pan {
                 if let Some(parent) = parent {
                     attribute(p, "parent", parent, r)
                 }
-                match attrs {
-                    ["ip", ip] | ["ipv6", "address", ip, ..] => address(p, ip, None, r, d),
-                    ["tag", id] => attribute(p, "dot1q", id, r),
-                    ["link-state", value] => p.disabled = *value == "down",
-                    ["aggregate-group", name] => attribute(p, "aggregate_group", name, r),
-                    ["mtu", value] => attribute(p, "mtu", value, r),
-                    _ => {}
+                if let ["link-state", value] = attrs {
+                    p.disabled = *value == "down";
+                } else {
+                    fields::apply(fields::PANOS, p, attrs, r, d);
                 }
             }
             ["network", "virtual-router", vr, "interface", members @ ..] => {

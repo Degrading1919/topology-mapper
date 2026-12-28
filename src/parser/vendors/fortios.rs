@@ -107,6 +107,7 @@ fn blocks(src: &Source, d: &mut Vec<Diagnostic>) -> Vec<Block> {
                         | "update-source"
                         | "mode"
                         | "secondary-IP"
+                        | "mtu"
                 ) {
                     b.fields.insert(key.to_string(), (tokens[2..].to_vec(), r));
                 }
@@ -176,16 +177,9 @@ pub(super) fn parse(src: &Source, dev: &mut Device, d: &mut Vec<Diagnostic>) {
                 {
                     address(p, &values[0], values.get(1).map(String::as_str), r, d);
                 }
-                for (key, attr) in [
-                    ("type", "interface_kind"),
-                    ("interface", "parent"),
-                    ("vlanid", "dot1q"),
-                    ("role", "interface_role"),
-                    ("vdom", "vdom"),
-                    ("secondary-IP", "secondary_enabled"),
-                ] {
-                    if !v(key).is_empty() {
-                        attribute(p, attr, v(key), b.at(key))
+                for (key, (values, r)) in &b.fields {
+                    if let [value] = values.as_slice() {
+                        fields::apply(fields::FORTIOS, p, &[key, value], r, d);
                     }
                 }
                 if let Some((members, r)) = b.fields.get("member") {
